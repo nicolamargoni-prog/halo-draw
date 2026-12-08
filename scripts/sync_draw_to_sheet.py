@@ -14,6 +14,7 @@ FORCE_SYNC = os.environ.get("FORCE_SYNC", "false").lower() == "true"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/datastore",
 ]
 
 creds = Credentials.from_service_account_info(GCP_SA_KEY, scopes=SCOPES)
