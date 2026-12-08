@@ -26,6 +26,7 @@ jobs:
       - name: Scrivi vincitori su Google Sheets
         env:
           SHEET_ID: ${{ secrets.SHEET_ID }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           FORCE_SYNC: ${{ github.event.inputs.force_sync || 'false' }}
         run: python scripts/sync_draw_to_sheet.py
