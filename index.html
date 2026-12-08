@@ -783,7 +783,22 @@
       return ref.id;
     }
   }
-
+document.getElementById("btn-load-drive").onclick = async () => {
+    const btn = document.getElementById("btn-load-drive");
+    btn.disabled = true;
+    document.getElementById("mgr-status").textContent = "Avvio lettura screenshot da Drive... attendi ~30-40 secondi, la bozza apparirà in automatico.";
+    try {
+      const r = await fetch("/.netlify/functions/trigger-draft", { method: "POST" });
+      if (!r.ok) {
+        document.getElementById("mgr-status").textContent = `Errore avvio lettura Drive (${r.status}).`;
+      }
+    } catch (err) {
+      console.error(err);
+      document.getElementById("mgr-status").textContent = "Errore di rete durante l'avvio lettura Drive.";
+    } finally {
+      setTimeout(() => { btn.disabled = false; }, 15000);
+    }
+  };
   document.getElementById("btn-save-draft").onclick = async () => {
     await saveDraft();
     document.getElementById("mgr-status").textContent = "Draft saved successfully (duplicates & overlaps cleaned).";
