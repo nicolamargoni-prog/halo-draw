@@ -1,0 +1,31 @@
+name: Sincronizza Estrazione su Foglio
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: "Forza sincronizzazione anche se già eseguita (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  sync-sheet:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Scrivi vincitori su Google Sheets
+        env:
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          FORCE_SYNC: ${{ github.event.inputs.force_sync || 'false' }}
+        run: python scripts/sync_draw_to_sheet.py
