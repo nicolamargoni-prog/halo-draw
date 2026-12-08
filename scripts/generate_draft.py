@@ -109,7 +109,7 @@ def extract_donations_from_drive():
         img_bytes = buf.getvalue()
 
         resp = genai_client.models.generate_content(
-            model="gemini-2.5-flash",
+           model="gemini-3.5-flash-lite",
             contents=[
                 types.Part.from_bytes(data=img_bytes, mime_type=f["mimeType"]),
                 prompt,
