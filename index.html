@@ -38,11 +38,19 @@
       padding: 10px 14px;
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
     }
+    .brand-group { display: flex; align-items: center; gap: 12px; }
     .brand {
       display: flex; align-items: center; gap: 8px;
       font-weight: 800; letter-spacing: 2px; font-size: 16px;
     }
     .brand-dot { width: 12px; height: 12px; border-radius: 3px; background: var(--blue); }
+    .online-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11px; font-weight: 700; letter-spacing: 0.8px; color: #a7f3d0;
+      background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35);
+      padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+    }
+    .online-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
     nav { display: flex; flex-wrap: wrap; gap: 6px; }
     .nav-btn {
       background: transparent; color: var(--muted);
@@ -84,6 +92,7 @@
       padding: 10px 16px; font-size: 13px; font-weight: 700; cursor: pointer;
     }
     .btn:hover { background: var(--blue-dark); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn.secondary { background: #1e293b; border: 1px solid var(--border); color: var(--text); }
     .btn.green { background: var(--green-dark); }
     .btn.danger { background: rgba(239, 68, 68, 0.15); border: 1px solid var(--red); color: #fca5a5; }
@@ -124,11 +133,22 @@
       padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 13px; white-space: pre-wrap; margin-bottom: 12px;
     }
+    .stats-box {
+      margin-top: 14px; padding: 12px; border-radius: 10px;
+      background: var(--card-2); border: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px;
+      font-size: 13px;
+    }
+    .warn-box {
+      margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+      background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca; font-size: 13px;
+    }
     .hist-item {
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 14px; margin-bottom: 12px;
     }
-    .hist-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .hist-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
     .hist-body { display: none; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
     .hist-body.open { display: block; }
     .guide-list { padding-left: 18px; color: #cbd5e1; font-size: 14px; }
@@ -140,7 +160,10 @@
 
 <header>
   <div class="nav-wrap">
-    <div class="brand"><span class="brand-dot"></span> HALO</div>
+    <div class="brand-group">
+      <div class="brand"><span class="brand-dot"></span> HALO</div>
+      <div class="online-pill"><span class="online-dot"></span> <span id="online-count">1</span> ONLINE</div>
+    </div>
     <nav>
       <button class="nav-btn active" data-view="home">Home</button>
       <button class="nav-btn" data-view="history">History</button>
@@ -267,15 +290,21 @@
             <label>Train Candidates (1 per line or CSV)</label>
             <input id="file-train" type="file" accept=".csv,.txt" style="margin-bottom:6px;" />
             <textarea id="txt-train" placeholder="Paste names (UTF-8 supported)..."></textarea>
-            <div id="cnt-train" class="muted" style="margin-top:4px;">0 candidates</div>
           </div>
           <div>
             <label>VIP Candidates (1 per line or CSV)</label>
             <input id="file-vip" type="file" accept=".csv,.txt" style="margin-bottom:6px;" />
             <textarea id="txt-vip" placeholder="Paste names (UTF-8 supported)..."></textarea>
-            <div id="cnt-vip" class="muted" style="margin-top:4px;">0 candidates</div>
           </div>
         </div>
+
+        <div class="stats-box">
+          <div>Train Candidates: <b id="st-train">0</b></div>
+          <div>VIP Eligible: <b id="st-vip">0</b></div>
+          <div>Duplicates Removed: <b id="st-dup">0</b></div>
+          <div>Train/VIP Overlap: <b id="st-ovl">0</b></div>
+        </div>
+        <div id="validation-warnings"></div>
 
         <div class="action-bar" style="justify-content:flex-start;">
           <button id="btn-save-draft" class="btn secondary">Save Draft</button>
@@ -292,7 +321,7 @@
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
   import {
-    getFirestore, collection, doc, addDoc, updateDoc, deleteDoc,
+    getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc,
     query, orderBy, limit, onSnapshot, serverTimestamp
   } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
   import {
@@ -318,6 +347,26 @@
   let replayTimer = null;
   let replaySkipped = false;
 
+  // --- ONLINE PRESENCE (Firestore heartbeat every 45s) ---
+  const sessionId = sessionStorage.getItem("halo_sid") || (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
+  sessionStorage.setItem("halo_sid", sessionId);
+  const presenceRef = doc(db, "presence", sessionId);
+
+  async function pingPresence() {
+    try { await setDoc(presenceRef, { lastSeen: Date.now() }); } catch (_) {}
+  }
+  pingPresence();
+  setInterval(pingPresence, 45000);
+  window.addEventListener("beforeunload", () => { try { deleteDoc(presenceRef); } catch (_) {} });
+
+  onSnapshot(collection(db, "presence"), snap => {
+    const cutoff = Date.now() - 90000;
+    let active = 0;
+    snap.forEach(d => { if ((d.data().lastSeen || 0) >= cutoff) active++; });
+    document.getElementById("online-count").textContent = Math.max(1, active);
+  });
+
+  // --- NAVIGATION ---
   document.querySelectorAll(".nav-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
@@ -327,11 +376,85 @@
     });
   });
 
-  function parseNames(text) {
+  // --- UTILITIES & VALIDATION ---
+  function parseRawNames(text) {
     return text.split(/\r?\n/)
       .map(l => l.split(",")[0].replace(/^"|"$/g, "").trim())
       .filter(Boolean);
   }
+
+  function analyzePools() {
+    const rawTrain = parseRawNames(document.getElementById("txt-train").value);
+    const rawVip = parseRawNames(document.getElementById("txt-vip").value);
+
+    let duplicatesRemoved = 0;
+    const trainSeen = new Set();
+    const trainUnique = [];
+    for (const n of rawTrain) {
+      const k = n.toLowerCase();
+      if (trainSeen.has(k)) { duplicatesRemoved++; continue; }
+      trainSeen.add(k);
+      trainUnique.push(n);
+    }
+
+    const vipSeen = new Set();
+    const vipUniqueRaw = [];
+    for (const n of rawVip) {
+      const k = n.toLowerCase();
+      if (vipSeen.has(k)) { duplicatesRemoved++; continue; }
+      vipSeen.add(k);
+      vipUniqueRaw.push(n);
+    }
+
+    let overlapCount = 0;
+    const vipEligible = [];
+    for (const n of vipUniqueRaw) {
+      if (trainSeen.has(n.toLowerCase())) { overlapCount++; continue; }
+      vipEligible.push(n);
+    }
+
+    const reqTrain = (+document.getElementById("cfg-train-n").value || 7) + (+document.getElementById("cfg-train-r").value || 0);
+    const reqVip = (+document.getElementById("cfg-vip-n").value || 7) + (+document.getElementById("cfg-vip-r").value || 0);
+
+    document.getElementById("st-train").textContent = trainUnique.length;
+    document.getElementById("st-vip").textContent = vipEligible.length;
+    document.getElementById("st-dup").textContent = duplicatesRemoved;
+    document.getElementById("st-ovl").textContent = overlapCount;
+
+    const warnings = [];
+    if (trainUnique.length < reqTrain) {
+      warnings.push(`Train Pool requires at least ${reqTrain} unique players (currently ${trainUnique.length}).`);
+    }
+    if (vipEligible.length < reqVip) {
+      warnings.push(`VIP eligible pool requires at least ${reqVip} unique players after Train overlap (currently ${vipEligible.length}).`);
+    }
+
+    const warnBox = document.getElementById("validation-warnings");
+    warnBox.innerHTML = warnings.map(w => `<div class="warn-box">${escapeHtml(w)}</div>`).join("");
+    document.getElementById("btn-start-draw").disabled = warnings.length > 0;
+
+    return { trainUnique, vipEligible, valid: warnings.length === 0 };
+  }
+
+  ["txt-train", "txt-vip", "cfg-train-n", "cfg-train-r", "cfg-vip-n", "cfg-vip-r"].forEach(id => {
+    document.getElementById(id).addEventListener("input", analyzePools);
+  });
+
+  function bindCsvInput(fileId, txtId) {
+    document.getElementById(fileId).addEventListener("change", e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => {
+        document.getElementById(txtId).value = ev.target.result;
+        analyzePools();
+      };
+      reader.readAsText(file, "UTF-8");
+    });
+  }
+  bindCsvInput("file-train", "txt-train");
+  bindCsvInput("file-vip", "txt-vip");
+
   function secureShuffle(arr) {
     const a = [...arr];
     for (let i = a.length - 1; i > 0; i--) {
@@ -354,22 +477,6 @@
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
   }
-
-  function bindCsvInput(fileId, txtId, cntId) {
-    const txt = document.getElementById(txtId);
-    const cnt = document.getElementById(cntId);
-    const upd = () => cnt.textContent = `${parseNames(txt.value).length} candidates`;
-    txt.addEventListener("input", upd);
-    document.getElementById(fileId).addEventListener("change", e => {
-      const file = e.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = ev => { txt.value = ev.target.result; upd(); };
-      reader.readAsText(file, "UTF-8");
-    });
-  }
-  bindCsvInput("file-train", "txt-train", "cnt-train");
-  bindCsvInput("file-vip", "txt-vip", "cnt-vip");
 
   function renderDrawCards(draw, limitCount = Infinity) {
     const groups = [
@@ -600,7 +707,7 @@
 
   function loadDraftIntoForm() {
     const draft = allDraws.find(d => d.status === "DRAFT");
-    if (!draft) { activeDraftId = null; return; }
+    if (!draft) { activeDraftId = null; analyzePools(); return; }
     activeDraftId = draft.id;
     document.getElementById("cfg-train-n").value = draft.trainCount ?? 7;
     document.getElementById("cfg-train-r").value = draft.trainReserveCount ?? 5;
@@ -610,9 +717,8 @@
     document.getElementById("cfg-step-s").value = draft.stepSeconds ?? 2;
     document.getElementById("txt-train").value = (draft.trainCandidates || []).join("\n");
     document.getElementById("txt-vip").value = (draft.vipCandidates || []).join("\n");
-    document.getElementById("cnt-train").textContent = `${(draft.trainCandidates || []).length} candidates`;
-    document.getElementById("cnt-vip").textContent = `${(draft.vipCandidates || []).length} candidates`;
     document.getElementById("mgr-status").textContent = `Loaded draft created on ${fmtDate(draft.createdAt)}`;
+    analyzePools();
   }
 
   const q = query(collection(db, "draws"), orderBy("createdAt", "desc"), limit(20));
@@ -653,10 +759,11 @@
   document.getElementById("btn-logout").onclick = () => signOut(auth);
 
   async function saveDraft() {
+    const { trainUnique, vipEligible } = analyzePools();
     const payload = {
       status: "DRAFT",
-      trainCandidates: parseNames(document.getElementById("txt-train").value),
-      vipCandidates: parseNames(document.getElementById("txt-vip").value),
+      trainCandidates: trainUnique,
+      vipCandidates: vipEligible,
       trainCount: +document.getElementById("cfg-train-n").value || 7,
       trainReserveCount: +document.getElementById("cfg-train-r").value || 5,
       vipCount: +document.getElementById("cfg-vip-n").value || 7,
@@ -678,26 +785,22 @@
 
   document.getElementById("btn-save-draft").onclick = async () => {
     await saveDraft();
-    document.getElementById("mgr-status").textContent = "Draft saved successfully.";
+    document.getElementById("mgr-status").textContent = "Draft saved successfully (duplicates & overlaps cleaned).";
   };
 
   document.getElementById("btn-start-draw").onclick = async () => {
-    const trainList = parseNames(document.getElementById("txt-train").value);
-    const vipList = parseNames(document.getElementById("txt-vip").value);
+    const { trainUnique, vipEligible, valid } = analyzePools();
+    if (!valid) return;
+
     const tN = +document.getElementById("cfg-train-n").value || 7;
     const tR = +document.getElementById("cfg-train-r").value || 5;
     const vN = +document.getElementById("cfg-vip-n").value || 7;
     const vR = +document.getElementById("cfg-vip-r").value || 5;
     const stepS = +document.getElementById("cfg-step-s").value || 2;
 
-    if (trainList.length < tN || vipList.length < vN) {
-      alert("Not enough candidates for the selected number of winners.");
-      return;
-    }
-
     const drawId = await saveDraft();
-    const tShuf = secureShuffle(trainList);
-    const vShuf = secureShuffle(vipList);
+    const tShuf = secureShuffle(trainUnique);
+    const vShuf = secureShuffle(vipEligible);
 
     const trainDrivers = tShuf.slice(0, tN);
     const trainReserves = tShuf.slice(tN, tN + tR);
