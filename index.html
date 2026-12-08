@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HALO — Weekly Train & VIP Draw</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #131c31;
+      --card-2: #0f172a;
+      --border: #24324d;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --blue: #3b82f6;
+      --blue-dark: #1d4ed8;
+      --green: #10b981;
+      --green-dark: #047857;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.45;
+    }
+    header {
+      position: sticky; top: 0; z-index: 50;
+      background: rgba(11, 17, 32, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-wrap {
+      max-width: 920px; margin: 0 auto;
+      padding: 10px 14px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 8px;
+      font-weight: 800; letter-spacing: 2px; font-size: 16px;
+    }
+    .brand-dot { width: 12px; height: 12px; border-radius: 3px; background: var(--blue); }
+    nav { display: flex; flex-wrap: wrap; gap: 6px; }
+    .nav-btn {
+      background: transparent; color: var(--muted);
+      border: 1px solid transparent; border-radius: 8px;
+      padding: 6px 11px; font-size: 12px; font-weight: 700;
+      letter-spacing: 0.8px; cursor: pointer; text-transform: uppercase;
+    }
+    .nav-btn.active {
+      color: var(--text); border-color: var(--blue);
+      background: rgba(59, 130, 246, 0.14);
+    }
+
+    main { max-width: 820px; margin: 0 auto; padding: 20px 14px 48px; }
+    .view { display: none; }
+    .view.active { display: block; }
+
+    .hero { text-align: center; margin-bottom: 20px; }
+    .hero h1 { font-size: 26px; letter-spacing: 2px; font-weight: 800; }
+    .hero .sub { color: var(--muted); font-size: 12px; letter-spacing: 2.5px; margin-top: 4px; text-transform: uppercase; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 8px;
+      margin-top: 14px; padding: 6px 16px; border-radius: 999px;
+      font-size: 12px; font-weight: 800; letter-spacing: 1.2px; text-transform: uppercase;
+      border: 1px solid var(--green); color: #d1fae5; background: rgba(16, 185, 129, 0.15);
+    }
+    .badge.live { border-color: var(--red); color: #fee2e2; background: rgba(239, 68, 68, 0.2); animation: pulse 1.2s infinite; }
+    .badge.replay { border-color: var(--amber); color: #fef3c7; background: rgba(245, 158, 11, 0.18); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.55; } }
+
+    .meta-time { color: var(--muted); font-size: 13px; margin-top: 10px; }
+
+    .action-bar {
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 10px;
+      margin: 14px 0 18px;
+    }
+    .btn {
+      background: var(--blue); color: #fff; border: none; border-radius: 10px;
+      padding: 10px 16px; font-size: 13px; font-weight: 700; cursor: pointer;
+    }
+    .btn:hover { background: var(--blue-dark); }
+    .btn.secondary { background: #1e293b; border: 1px solid var(--border); color: var(--text); }
+    .btn.green { background: var(--green-dark); }
+    .btn.danger { background: rgba(239, 68, 68, 0.15); border: 1px solid var(--red); color: #fca5a5; }
+    .btn.sm { padding: 6px 12px; font-size: 12px; }
+
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px; margin-bottom: 16px;
+    }
+    .card-head {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 12px; font-size: 13px; font-weight: 800; letter-spacing: 1.2px; text-transform: uppercase;
+    }
+    .card-head .count { color: var(--muted); font-weight: 700; }
+    .list-item {
+      background: var(--card-2); border: 1px solid #1e293b;
+      border-radius: 10px; padding: 10px 14px; margin-bottom: 8px;
+      display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600;
+      animation: fadeIn 0.35s ease;
+    }
+    .list-item:last-child { margin-bottom: 0; }
+    .check { color: var(--green); font-weight: 900; }
+    .slot-num { color: var(--muted); font-size: 12px; min-width: 24px; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 700; text-transform: uppercase; }
+    input, textarea {
+      width: 100%; background: var(--card-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+      font-size: 14px; font-family: inherit;
+    }
+    textarea { min-height: 120px; resize: vertical; }
+    .copy-box {
+      background: #070b14; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px; white-space: pre-wrap; margin-bottom: 12px;
+    }
+    .hist-item {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px; margin-bottom: 12px;
+    }
+    .hist-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .hist-body { display: none; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .hist-body.open { display: block; }
+    .guide-list { padding-left: 18px; color: #cbd5e1; font-size: 14px; }
+    .guide-list li { margin-bottom: 6px; }
+    .muted { color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="nav-wrap">
+    <div class="brand"><span class="brand-dot"></span> HALO</div>
+    <nav>
+      <button class="nav-btn active" data-view="home">Home</button>
+      <button class="nav-btn" data-view="history">History</button>
+      <button class="nav-btn" data-view="guide">Guide</button>
+      <button class="nav-btn" data-view="manager">Manager</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <!-- HOME VIEW -->
+  <section id="view-home" class="view active">
+    <div class="hero">
+      <h1>TRAIN WEEKLY DRAW</h1>
+      <div class="sub">HALO · COMMAND CENTER</div>
+      <div id="home-badge" class="badge">LOADING...</div>
+      <div id="home-time" class="meta-time"></div>
+      <div id="home-actions" class="action-bar"></div>
+    </div>
+    <div id="home-results"></div>
+  </section>
+
+  <!-- HISTORY VIEW -->
+  <section id="view-history" class="view">
+    <div class="hero">
+      <h1>TRAIN DRAW HISTORY</h1>
+      <div class="sub">HALO · OFFICIAL RESULTS</div>
+    </div>
+    <div id="history-list"></div>
+  </section>
+
+  <!-- GUIDE VIEW -->
+  <section id="view-guide" class="view">
+    <div class="hero">
+      <h1>ALLIANCE RULES</h1>
+      <div class="sub">WEEKLY TRAIN & VIP SCHEDULE</div>
+    </div>
+    <div class="card">
+      <div class="card-head"><span>1. Daily Departure Slots</span></div>
+      <ul class="guide-list">
+        <li><b>Slot 1 — 14:00–15:00 CET (Deadline 15:00):</b> Mon–Wed = R4/R5 rotation. Thu–Sun = Previous week VS (#1–#4 Train, #5–#8 VIP; PUSH = weekly VS, ECO = Saturday daily VS).</li>
+        <li><b>Slot 2 — 19:00–20:00 CET (Deadline 20:00):</b> Mon–Sun = Public donation draw (#1–#7 Train & #1–#7 VIP).</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-head"><span>2. Donations & Draw</span></div>
+      <ul class="guide-list">
+        <li><b>Cutoff:</b> Sunday evening between 20:30 and 21:00 CET.</li>
+        <li><b>Public Draw:</b> Monday after 21:00 CET (Train > 75,000; VIP 50,000–74,999).</li>
+        <li><b>Minimum 14 Train Pool:</b> If fewer than 14 eligible members reach 75,000, the Train list is filled in descending order with the closest eligible scores below 75,000 up to 14 participants.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-head"><span>3. Limits & Penalties</span></div>
+      <ul class="guide-list">
+        <li><b>Rank:</b> Only R3 and R4/R5 members can drive the Train.</li>
+        <li><b>Limits:</b> Max 1 Train/VIP per week, max 4 across the 4 weeks of a League.</li>
+        <li><b>Penalties:</b> Exclusion for missing 7.2M daily VS, 40,000 weekly donations, or incorrect hive position.</li>
+        <li><b>No-Show:</b> Forfeited to an R4 member after 15:00 CET (Slot 1) or 20:00 CET (Slot 2).</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- MANAGER VIEW -->
+  <section id="view-manager" class="view">
+    <div class="hero">
+      <h1>MANAGER DASHBOARD</h1>
+      <div class="sub">HALO · ADMIN CONTROL</div>
+    </div>
+
+    <div id="mgr-login-box" class="card">
+      <div class="card-head"><span>Admin Login</span></div>
+      <label>Email</label>
+      <input id="login-email" type="email" placeholder="admin@email.com" />
+      <label>Password</label>
+      <input id="login-pass" type="password" placeholder="••••••••" />
+      <div class="action-bar" style="justify-content:flex-start;">
+        <button id="btn-login" class="btn">Login</button>
+      </div>
+      <div id="login-err" class="muted" style="color:var(--red);"></div>
+    </div>
+
+    <div id="mgr-panel" style="display:none;">
+      <div class="card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div><span class="muted">Logged in as</span> <b id="mgr-user"></b></div>
+        <button id="btn-logout" class="btn secondary sm">Logout</button>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><span>Prepare / Edit Draw (Draft)</span></div>
+        <p class="muted" style="margin-bottom:10px;">
+          Creating or editing a draft does NOT affect the public Home page until you click <b>Start Live Draw</b>.
+        </p>
+
+        <div class="grid-2">
+          <div>
+            <label>Train Drivers</label>
+            <input id="cfg-train-n" type="number" value="7" min="1" max="20" />
+          </div>
+          <div>
+            <label>Train Reserves</label>
+            <input id="cfg-train-r" type="number" value="5" min="0" max="20" />
+          </div>
+          <div>
+            <label>VIP Winners</label>
+            <input id="cfg-vip-n" type="number" value="7" min="1" max="20" />
+          </div>
+          <div>
+            <label>VIP Reserves</label>
+            <input id="cfg-vip-r" type="number" value="5" min="0" max="20" />
+          </div>
+          <div>
+            <label>Replay Window (Hours)</label>
+            <input id="cfg-replay-h" type="number" value="6" min="0" max="48" />
+          </div>
+          <div>
+            <label>Suspense Interval (Seconds)</label>
+            <input id="cfg-step-s" type="number" value="2" min="1" max="10" />
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-top:12px;">
+          <div>
+            <label>Train Candidates (1 per line or CSV)</label>
+            <input id="file-train" type="file" accept=".csv,.txt" style="margin-bottom:6px;" />
+            <textarea id="txt-train" placeholder="Paste names (UTF-8 supported)..."></textarea>
+            <div id="cnt-train" class="muted" style="margin-top:4px;">0 candidates</div>
+          </div>
+          <div>
+            <label>VIP Candidates (1 per line or CSV)</label>
+            <input id="file-vip" type="file" accept=".csv,.txt" style="margin-bottom:6px;" />
+            <textarea id="txt-vip" placeholder="Paste names (UTF-8 supported)..."></textarea>
+            <div id="cnt-vip" class="muted" style="margin-top:4px;">0 candidates</div>
+          </div>
+        </div>
+
+        <div class="action-bar" style="justify-content:flex-start;">
+          <button id="btn-save-draft" class="btn secondary">Save Draft</button>
+          <button id="btn-start-draw" class="btn green">Start Live Draw</button>
+        </div>
+        <div id="mgr-status" class="muted"></div>
+      </div>
+
+      <div id="mgr-latest-results"></div>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import {
+    getFirestore, collection, doc, addDoc, updateDoc, deleteDoc,
+    query, orderBy, limit, onSnapshot, serverTimestamp
+  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+  import {
+    getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged
+  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyCcAr6KeEz1xvuyIMmQwTB3F6jP2MxWtgY",
+    authDomain: "lastwar-treni.firebaseapp.com",
+    projectId: "lastwar-treni",
+    storageBucket: "lastwar-treni.firebasestorage.app",
+    messagingSenderId: "590951049290",
+    appId: "1:590951049290:web:4560be7707fef675cd9eb3"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+  const auth = getAuth(app);
+
+  let currentUser = null;
+  let allDraws = [];
+  let activeDraftId = null;
+  let replayTimer = null;
+  let replaySkipped = false;
+
+  document.querySelectorAll(".nav-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("view-" + btn.dataset.view).classList.add("active");
+    });
+  });
+
+  function parseNames(text) {
+    return text.split(/\r?\n/)
+      .map(l => l.split(",")[0].replace(/^"|"$/g, "").trim())
+      .filter(Boolean);
+  }
+  function secureShuffle(arr) {
+    const a = [...arr];
+    for (let i = a.length - 1; i > 0; i--) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      const j = buf[0] % (i + 1);
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+  function fmtDate(ts) {
+    if (!ts) return "—";
+    const d = ts.toDate ? ts.toDate() : new Date(ts);
+    return d.toLocaleString("it-IT", { dateStyle: "short", timeStyle: "medium" });
+  }
+  function isoDate(ts) {
+    const d = ts && ts.toDate ? ts.toDate() : new Date();
+    return d.toISOString().slice(0, 10);
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+  }
+
+  function bindCsvInput(fileId, txtId, cntId) {
+    const txt = document.getElementById(txtId);
+    const cnt = document.getElementById(cntId);
+    const upd = () => cnt.textContent = `${parseNames(txt.value).length} candidates`;
+    txt.addEventListener("input", upd);
+    document.getElementById(fileId).addEventListener("change", e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => { txt.value = ev.target.result; upd(); };
+      reader.readAsText(file, "UTF-8");
+    });
+  }
+  bindCsvInput("file-train", "txt-train", "cnt-train");
+  bindCsvInput("file-vip", "txt-vip", "cnt-vip");
+
+  function renderDrawCards(draw, limitCount = Infinity) {
+    const groups = [
+      { title: "TRAIN DRIVERS", items: draw.trainDrivers || [] },
+      { title: "TRAIN RESERVES", items: draw.trainReserves || [] },
+      { title: "VIP WINNERS", items: draw.vipWinners || [] },
+      { title: "VIP RESERVES", items: draw.vipReserves || [] }
+    ];
+    let shown = 0;
+    return groups.map(g => {
+      const visible = [];
+      for (const name of g.items) {
+        if (shown < limitCount) { visible.push(name); shown++; }
+      }
+      return `
+        <div class="card">
+          <div class="card-head">
+            <span>${g.title}</span>
+            <span class="count">${visible.length}/${g.items.length}</span>
+          </div>
+          ${visible.length ? visible.map((n, i) => `
+            <div class="list-item">
+              <span class="check">✓</span>
+              <span class="slot-num">#${i + 1}</span>
+              <span>${escapeHtml(n)}</span>
+            </div>
+          `).join("") : `<div class="muted">Waiting...</div>`}
+        </div>
+      `;
+    }).join("");
+  }
+
+  window.downloadDrawImage = function(drawId) {
+    const draw = allDraws.find(d => d.id === drawId);
+    if (!draw) return;
+
+    const groups = [
+      { title: "TRAIN DRIVERS", color: "#3b82f6", items: draw.trainDrivers || [] },
+      { title: "TRAIN RESERVES", color: "#60a5fa", items: draw.trainReserves || [] },
+      { title: "VIP WINNERS", color: "#10b981", items: draw.vipWinners || [] },
+      { title: "VIP RESERVES", color: "#34d399", items: draw.vipReserves || [] }
+    ];
+
+    const W = 1080;
+    const rowH = 48;
+    const totalRows = groups.reduce((s, g) => s + g.items.length, 0);
+    const H = 260 + groups.length * 85 + totalRows * rowH + 60;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext("2d");
+
+    ctx.fillStyle = "#0b1120";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "bold 46px Segoe UI, Roboto, sans-serif";
+    ctx.fillText("HALO — OFFICIAL DRAW RESULTS", W / 2, 85);
+
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "bold 26px Segoe UI, Roboto, sans-serif";
+    ctx.fillText(`Completed: ${fmtDate(draw.completedAt || draw.createdAt)}`, W / 2, 138);
+
+    let y = 200;
+    for (const g of groups) {
+      const boxH = 58 + g.items.length * rowH + 16;
+      ctx.fillStyle = "#131c31";
+      ctx.strokeStyle = "#24324d";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(60, y, W - 120, boxH, 16);
+      ctx.fill(); ctx.stroke();
+
+      ctx.fillStyle = g.color;
+      ctx.fillRect(60, y + 16, 8, 30);
+
+      ctx.textAlign = "left";
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 26px Segoe UI, Roboto, sans-serif";
+      ctx.fillText(`${g.title} (${g.items.length})`, 88, y + 40);
+
+      let ry = y + 84;
+      g.items.forEach((name, idx) => {
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "bold 24px Segoe UI, Roboto, sans-serif";
+        ctx.fillText(`#${idx + 1}`, 88, ry);
+
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "600 28px Segoe UI, Roboto, sans-serif";
+        ctx.fillText(name, 150, ry);
+        ry += rowH;
+      });
+      y += boxH + 28;
+    }
+
+    const link = document.createElement("a");
+    link.download = `HALO_Estrazione_${isoDate(draw.completedAt || draw.createdAt)}.png`;
+    link.href = canvas.toDataURL("image/png");
+    link.click();
+  };
+
+  window.startReplay = function(drawId) {
+    const draw = allDraws.find(d => d.id === drawId);
+    if (!draw) return;
+    clearInterval(replayTimer);
+    replaySkipped = false;
+
+    document.querySelector('.nav-btn[data-view="home"]').click();
+    const total = (draw.trainDrivers?.length || 0) + (draw.trainReserves?.length || 0) +
+                  (draw.vipWinners?.length || 0) + (draw.vipReserves?.length || 0);
+    let step = 0;
+
+    const badge = document.getElementById("home-badge");
+    const timeEl = document.getElementById("home-time");
+    const actions = document.getElementById("home-actions");
+    const results = document.getElementById("home-results");
+
+    badge.className = "badge replay";
+    badge.textContent = "REPLAY IN PROGRESS";
+    timeEl.textContent = `Completed: ${fmtDate(draw.completedAt)}`;
+    actions.innerHTML = `<button class="btn secondary sm" id="btn-skip-replay">Skip / Show All</button>`;
+    document.getElementById("btn-skip-replay").onclick = () => {
+      clearInterval(replayTimer);
+      replaySkipped = true;
+      renderHomeStatic(draw);
+    };
+
+    results.innerHTML = renderDrawCards(draw, 0);
+    replayTimer = setInterval(() => {
+      step++;
+      results.innerHTML = renderDrawCards(draw, step);
+      if (step >= total) {
+        clearInterval(replayTimer);
+        renderHomeStatic(draw);
+      }
+    }, (draw.stepSeconds || 2) * 1000);
+  };
+
+  function renderHomeStatic(draw) {
+    const badge = document.getElementById("home-badge");
+    badge.className = "badge";
+    badge.textContent = "DRAW COMPLETE";
+    document.getElementById("home-time").textContent = `Completed: ${fmtDate(draw.completedAt)}`;
+    document.getElementById("home-actions").innerHTML = `
+      <button class="btn sm" onclick="downloadDrawImage('${draw.id}')">Download PNG</button>
+      <button class="btn secondary sm" onclick="startReplay('${draw.id}')">Watch Replay</button>
+    `;
+    document.getElementById("home-results").innerHTML = renderDrawCards(draw, Infinity);
+  }
+
+  function renderHome() {
+    const pub = allDraws.find(d => d.status === "LIVE" || d.status === "COMPLETED");
+    if (!pub) {
+      document.getElementById("home-badge").textContent = "NO DRAWS YET";
+      document.getElementById("home-results").innerHTML = "";
+      return;
+    }
+
+    if (pub.status === "LIVE") {
+      clearInterval(replayTimer);
+      const badge = document.getElementById("home-badge");
+      badge.className = "badge live";
+      badge.textContent = "LIVE DRAW IN PROGRESS";
+      document.getElementById("home-time").textContent = "Revealing winners one by one...";
+      document.getElementById("home-actions").innerHTML = "";
+      document.getElementById("home-results").innerHTML = renderDrawCards(pub, pub.revealedCount || 0);
+      return;
+    }
+
+    const replayMs = (pub.replayHours ?? 6) * 3600 * 1000;
+    const completedMs = pub.completedAt?.toDate ? pub.completedAt.toDate().getTime() : 0;
+    const inReplayWindow = completedMs > 0 && (Date.now() - completedMs) < replayMs;
+
+    if (inReplayWindow && !replaySkipped && !replayTimer) {
+      startReplay(pub.id);
+    } else if (!replayTimer) {
+      renderHomeStatic(pub);
+    }
+  }
+
+  function renderHistory() {
+    const completed = allDraws.filter(d => d.status === "COMPLETED");
+    const box = document.getElementById("history-list");
+    if (!completed.length) {
+      box.innerHTML = `<div class="card muted">No completed draws yet.</div>`;
+      return;
+    }
+    box.innerHTML = completed.map(d => `
+      <div class="hist-item">
+        <div class="hist-top">
+          <b>${fmtDate(d.completedAt)}</b>
+          <div style="display:flex; gap:6px;">
+            <button class="btn secondary sm" onclick="startReplay('${d.id}')">Replay</button>
+            <button class="btn sm" onclick="downloadDrawImage('${d.id}')">PNG</button>
+            <button class="btn secondary sm" onclick="document.getElementById('hb-${d.id}').classList.toggle('open')">+</button>
+            ${currentUser ? `<button class="btn danger sm" onclick="deleteDraw('${d.id}')">Delete</button>` : ""}
+          </div>
+        </div>
+        <div id="hb-${d.id}" class="hist-body">
+          ${renderDrawCards(d, Infinity)}
+        </div>
+      </div>
+    `).join("");
+  }
+
+  function renderManagerLatest() {
+    const latest = allDraws.find(d => d.status === "COMPLETED");
+    const box = document.getElementById("mgr-latest-results");
+    if (!latest) { box.innerHTML = ""; return; }
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <span>Latest Official Results (Copy-Ready)</span>
+          <button class="btn sm" onclick="downloadDrawImage('${latest.id}')">Download PNG</button>
+        </div>
+        <label>Train Drivers</label>
+        <div class="copy-box">${escapeHtml((latest.trainDrivers || []).join("\n"))}</div>
+        <label>Train Reserves</label>
+        <div class="copy-box">${escapeHtml((latest.trainReserves || []).join("\n"))}</div>
+        <label>VIP Winners</label>
+        <div class="copy-box">${escapeHtml((latest.vipWinners || []).join("\n"))}</div>
+        <label>VIP Reserves</label>
+        <div class="copy-box">${escapeHtml((latest.vipReserves || []).join("\n"))}</div>
+      </div>
+    `;
+  }
+
+  function loadDraftIntoForm() {
+    const draft = allDraws.find(d => d.status === "DRAFT");
+    if (!draft) { activeDraftId = null; return; }
+    activeDraftId = draft.id;
+    document.getElementById("cfg-train-n").value = draft.trainCount ?? 7;
+    document.getElementById("cfg-train-r").value = draft.trainReserveCount ?? 5;
+    document.getElementById("cfg-vip-n").value = draft.vipCount ?? 7;
+    document.getElementById("cfg-vip-r").value = draft.vipReserveCount ?? 5;
+    document.getElementById("cfg-replay-h").value = draft.replayHours ?? 6;
+    document.getElementById("cfg-step-s").value = draft.stepSeconds ?? 2;
+    document.getElementById("txt-train").value = (draft.trainCandidates || []).join("\n");
+    document.getElementById("txt-vip").value = (draft.vipCandidates || []).join("\n");
+    document.getElementById("cnt-train").textContent = `${(draft.trainCandidates || []).length} candidates`;
+    document.getElementById("cnt-vip").textContent = `${(draft.vipCandidates || []).length} candidates`;
+    document.getElementById("mgr-status").textContent = `Loaded draft created on ${fmtDate(draft.createdAt)}`;
+  }
+
+  const q = query(collection(db, "draws"), orderBy("createdAt", "desc"), limit(20));
+  onSnapshot(q, snap => {
+    allDraws = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    renderHome();
+    renderHistory();
+    if (currentUser) {
+      loadDraftIntoForm();
+      renderManagerLatest();
+    }
+  });
+
+  onAuthStateChanged(auth, user => {
+    currentUser = user;
+    document.getElementById("mgr-login-box").style.display = user ? "none" : "block";
+    document.getElementById("mgr-panel").style.display = user ? "block" : "none";
+    if (user) {
+      document.getElementById("mgr-user").textContent = user.email;
+      loadDraftIntoForm();
+      renderManagerLatest();
+    }
+    renderHistory();
+  });
+
+  document.getElementById("btn-login").onclick = async () => {
+    try {
+      await signInWithEmailAndPassword(
+        auth,
+        document.getElementById("login-email").value.trim(),
+        document.getElementById("login-pass").value
+      );
+      document.getElementById("login-err").textContent = "";
+    } catch (e) {
+      document.getElementById("login-err").textContent = e.message;
+    }
+  };
+  document.getElementById("btn-logout").onclick = () => signOut(auth);
+
+  async function saveDraft() {
+    const payload = {
+      status: "DRAFT",
+      trainCandidates: parseNames(document.getElementById("txt-train").value),
+      vipCandidates: parseNames(document.getElementById("txt-vip").value),
+      trainCount: +document.getElementById("cfg-train-n").value || 7,
+      trainReserveCount: +document.getElementById("cfg-train-r").value || 5,
+      vipCount: +document.getElementById("cfg-vip-n").value || 7,
+      vipReserveCount: +document.getElementById("cfg-vip-r").value || 5,
+      replayHours: +document.getElementById("cfg-replay-h").value || 6,
+      stepSeconds: +document.getElementById("cfg-step-s").value || 2,
+      updatedAt: serverTimestamp()
+    };
+    if (activeDraftId) {
+      await updateDoc(doc(db, "draws", activeDraftId), payload);
+      return activeDraftId;
+    } else {
+      payload.createdAt = serverTimestamp();
+      const ref = await addDoc(collection(db, "draws"), payload);
+      activeDraftId = ref.id;
+      return ref.id;
+    }
+  }
+
+  document.getElementById("btn-save-draft").onclick = async () => {
+    await saveDraft();
+    document.getElementById("mgr-status").textContent = "Draft saved successfully.";
+  };
+
+  document.getElementById("btn-start-draw").onclick = async () => {
+    const trainList = parseNames(document.getElementById("txt-train").value);
+    const vipList = parseNames(document.getElementById("txt-vip").value);
+    const tN = +document.getElementById("cfg-train-n").value || 7;
+    const tR = +document.getElementById("cfg-train-r").value || 5;
+    const vN = +document.getElementById("cfg-vip-n").value || 7;
+    const vR = +document.getElementById("cfg-vip-r").value || 5;
+    const stepS = +document.getElementById("cfg-step-s").value || 2;
+
+    if (trainList.length < tN || vipList.length < vN) {
+      alert("Not enough candidates for the selected number of winners.");
+      return;
+    }
+
+    const drawId = await saveDraft();
+    const tShuf = secureShuffle(trainList);
+    const vShuf = secureShuffle(vipList);
+
+    const trainDrivers = tShuf.slice(0, tN);
+    const trainReserves = tShuf.slice(tN, tN + tR);
+    const vipWinners = vShuf.slice(0, vN);
+    const vipReserves = vShuf.slice(vN, vN + vR);
+    const total = trainDrivers.length + trainReserves.length + vipWinners.length + vipReserves.length;
+
+    await updateDoc(doc(db, "draws", drawId), {
+      status: "LIVE",
+      trainDrivers, trainReserves, vipWinners, vipReserves,
+      revealedCount: 0,
+      startedAt: serverTimestamp()
+    });
+
+    document.getElementById("mgr-status").textContent = "Live draw started! Revealing names...";
+    let count = 0;
+    const timer = setInterval(async () => {
+      count++;
+      if (count < total) {
+        await updateDoc(doc(db, "draws", drawId), { revealedCount: count });
+      } else {
+        clearInterval(timer);
+        await updateDoc(doc(db, "draws", drawId), {
+          revealedCount: total,
+          status: "COMPLETED",
+          completedAt: serverTimestamp()
+        });
+        activeDraftId = null;
+        document.getElementById("mgr-status").textContent = "Draw completed & locked!";
+      }
+    }, stepS * 1000);
+  };
+
+  window.deleteDraw = async function(drawId) {
+    if (!confirm("Delete this draw from history?")) return;
+    await deleteDoc(doc(db, "draws", drawId));
+  };
+</script>
+</body>
+</html>
