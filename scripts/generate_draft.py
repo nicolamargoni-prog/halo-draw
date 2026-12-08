@@ -14,8 +14,8 @@ from firebase_admin import credentials, firestore
 # --- CONFIG ---
 SA_INFO = json.loads(os.environ["GCP_SA_KEY"])
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"]
-SHEET_ID = os.environ["SHEET_ID"]
+DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"].strip()
+SHEET_ID = os.environ["SHEET_ID"].strip()
 
 MIN_TRAIN_POOL = 14
 TRAIN_THRESHOLD = 75000
@@ -24,7 +24,7 @@ LEAGUE_LIMIT = 4
 
 SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",
-    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
 ]
 
 # --- 1. INIT CLIENTS ---
@@ -43,61 +43,119 @@ def norm(name: str) -> str:
     return re.sub(r"\s+", " ", name.strip()).lower()
 
 
-# --- 2. READ GOOGLE SHEET (ALLEATI & RIEPILOGO) ---
-def load_alliance_data():
-    sh = gc.open_by_key(SHEET_ID)
+def extract_league_prefix(col_a_value: str) -> str:
+    m = re.match(r"^(Lega\s+\d+)", col_a_value.strip(), re.IGNORECASE)
+    return m.group(1).lower() if m else ""
 
-    # ALLEATI: mappa nome -> {name, rank}
-    alleati_ws = sh.worksheet("ALLEATI")
-    alleati_rows = alleati_ws.get_all_values()
+
+# --- 2. READ & UPDATE ALLEATI (3 COLONNE: R4 | R3 | R2) ---
+def load_alleati(sh):
+    ws = sh.worksheet("ALLEATI")
+    rows = ws.get_all_values()
+    cols = {"R4": [], "R3": [], "R2": []}
+
+    for r in rows[1:]:
+        if len(r) > 0 and r[0].strip():
+            cols["R4"].append(r[0].strip())
+        if len(r) > 1 and r[1].strip():
+            cols["R3"].append(r[1].strip())
+        if len(r) > 2 and r[2].strip():
+            cols["R2"].append(r[2].strip())
+
+    return ws, cols
+
+
+def build_members_map(cols):
     members = {}
-    for row in alleati_rows[1:]:
-        if not row or not row[0].strip():
-            continue
-        name = row[0].strip()
-        rank = row[1].strip().upper() if len(row) > 1 else ""
-        members[norm(name)] = {"name": name, "rank": rank}
-
-    # RIEPILOGO: controlla chi ha già raggiunto il limite di 4 turni nella lega corrente
-    excluded_league = set()
-    try:
-        riep_ws = sh.worksheet("RIEPILOGO")
-        riep_rows = riep_ws.get_all_values()
-        headers = [h.upper() for h in riep_rows[0]]
-        # Cerca la colonna della lega (es. "LEGA 1 (MAX 4)" o simile)
-        lega_col = next((i for i, h in enumerate(headers) if "LEGA" in h), None)
-        if lega_col is not None:
-            for row in riep_rows[1:]:
-                if not row or not row[0].strip():
-                    continue
-                try:
-                    count = int(row[lega_col].strip())
-                    if count >= LEAGUE_LIMIT:
-                        excluded_league.add(norm(row[0]))
-                except (ValueError, IndexError):
-                    pass
-    except Exception as e:
-        print(f"Warning lettura RIEPILOGO: {e}")
-
-    return members, excluded_league
+    for rank in ("R4", "R3", "R2"):
+        for name in cols[rank]:
+            members[norm(name)] = {"name": name, "rank": rank}
+    return members
 
 
-# --- 3. DOWNLOAD SCREENSHOTS FROM DRIVE & EXTRACT WITH GEMINI ---
-def extract_donations_from_drive():
+def update_alleati_with_r2(ws, cols, r2_extracted):
+    """Aggiorna la colonna R2 di ALLEATI con i nomi letti dagli screenshot R2/R1."""
+    if not r2_extracted:
+        return cols
+
+    new_r2_map = {norm(n): n.strip() for n in r2_extracted if n.strip()}
+    old_r2 = list(cols["R2"])
+
+    # Rimuovi i nuovi R2 da R4/R3 se erano lì
+    new_r4 = [n for n in cols["R4"] if norm(n) not in new_r2_map]
+    new_r3 = [n for n in cols["R3"] if norm(n) not in new_r2_map]
+
+    # Chi era R2 ma non compare più nello screen R2 passa in R3
+    r4_r3_keys = {norm(n) for n in new_r4 + new_r3}
+    for old_name in old_r2:
+        if norm(old_name) not in new_r2_map and norm(old_name) not in r4_r3_keys:
+            new_r3.append(old_name)
+            r4_r3_keys.add(norm(old_name))
+
+    # Preserva la grafia ufficiale se già presente in ALLEATI
+    existing_map = build_members_map(cols)
+    new_r2 = [
+        existing_map[k]["name"] if k in existing_map else orig_name
+        for k, orig_name in new_r2_map.items()
+    ]
+
+    new_r4.sort(key=lambda s: s.lower())
+    new_r3.sort(key=lambda s: s.lower())
+    new_r2.sort(key=lambda s: s.lower())
+
+    max_len = max(len(new_r4), len(new_r3), len(new_r2))
+    out_rows = [[f"R4 ({len(new_r4)})", f"R3 ({len(new_r3)})", f"R2 ({len(new_r2)})"]]
+    for i in range(max_len):
+        out_rows.append([
+            new_r4[i] if i < len(new_r4) else "",
+            new_r3[i] if i < len(new_r3) else "",
+            new_r2[i] if i < len(new_r2) else "",
+        ])
+
+    # Pulisci eventuali righe residue in fondo e riscrivi A:C
+    prev_len = max(len(cols["R4"]), len(cols["R3"]), len(cols["R2"])) + 1
+    while len(out_rows) < prev_len:
+        out_rows.append(["", "", ""])
+
+    ws.update(range_name=f"A1:C{len(out_rows)}", values=out_rows)
+    print(f"Scheda ALLEATI aggiornata: R4={len(new_r4)}, R3={len(new_r3)}, R2={len(new_r2)}")
+    return {"R4": new_r4, "R3": new_r3, "R2": new_r2}
+
+
+# --- 3. DOWNLOAD & CLASSIFY ALL SCREENSHOTS FROM DRIVE ---
+def extract_all_from_drive():
     q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
     files = drive_service.files().list(q=q, fields="files(id, name, mimeType)").execute().get("files", [])
     if not files:
         raise RuntimeError("Nessuno screenshot trovato nella cartella Drive.")
 
     print(f"Trovati {len(files)} screenshot su Drive.")
-    scores = {}
+    donations = {}
+    vs_entries = {}
+    vs_type = ""
+    r2_names = []
 
     prompt = (
-        "Estrai tutti i giocatori e i relativi punti donazione settimanali da questo screenshot "
-        "di Last War: Survival Game. Rispondi SOLO con un array JSON valido di oggetti "
-        'nel formato [{"name": "NomeEsatto", "points": 75400}]. '
-        "Mantieni esattamente i caratteri speciali, accenti, simboli e alfabeti (cirillico, cinese, ecc.). "
-        "Converti i punti in intero (es. 75,400 -> 75400)."
+        "Analizza questo screenshot di Last War: Survival Game e classificalo in UNO di questi tipi:\n"
+        '1) "DONATIONS": classifica donazioni settimanali alleanza (punteggi tipici 0 - 150.000). '
+        "Ignora la riga verde riassuntiva in fondo (duplicato del giocatore corrente).\n"
+        '2) "VS": classifica Duello Alleanza / VS (punteggi in milioni es. 12.4M, 45,200,000). '
+        'Indica anche "vs_type": "PUSH" se è classifica settimanale/totale, "ECO" se è classifica giornaliera (es. sabato), altrimenti "".\n'
+        '3) "RANK_R2": lista membri dell\'alleanza che mostra i gradi R2 o R1.\n'
+        '4) "OTHER": qualsiasi altra schermata.\n\n'
+        "Rispondi SOLO con un JSON valido in questo formato:\n"
+        "{\n"
+        '  "type": "DONATIONS" | "VS" | "RANK_R2" | "OTHER",\n'
+        '  "vs_type": "PUSH" | "ECO" | "",\n'
+        '  "entries": [\n'
+        '    {"name": "NomeEsatto", "points": 75400, "rank": 1}\n'
+        "  ]\n"
+        "}\n"
+        "REGOLE IMPORTANTI:\n"
+        "- Rimuovi eventuali prefissi di grado (R1, R2, R3, R4, R5) dal nome del giocatore.\n"
+        "- Mantieni ESATTAMENTE caratteri speciali, accenti, simboli e alfabeti (cirillico, greco, cinese, ecc.).\n"
+        "- Per DONATIONS e VS converti i punti in intero (es. 75,400 -> 75400; 12.4M -> 12400000).\n"
+        "- Per RANK_R2 inserisci solo i giocatori di grado R2 o R1 (points=0)."
     )
 
     for f in files:
@@ -109,97 +167,46 @@ def extract_donations_from_drive():
         img_bytes = buf.getvalue()
 
         resp = genai_client.models.generate_content(
-           model="gemini-3.5-flash-lite",
+            model="gemini-3.5-flash-lite",
             contents=[
                 types.Part.from_bytes(data=img_bytes, mime_type=f["mimeType"]),
                 prompt,
             ],
             config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
-        data = json.loads(resp.text)
-        for item in data:
-            n = str(item.get("name", "")).strip()
-            pts = int(item.get("points", 0))
-            if not n:
-                continue
-            k = norm(n)
-            if k not in scores or pts > scores[k]["points"]:
-                scores[k] = {"name": n, "points": pts}
+        parsed = json.loads(resp.text)
+        kind = str(parsed.get("type", "OTHER")).upper()
+        entries = parsed.get("entries", [])
+        print(f"  - {f['name']}: classificato come {kind} ({len(entries)} voci)")
 
-    return list(scores.values())
+        if kind == "DONATIONS":
+            for item in entries:
+                n = str(item.get("name", "")).strip()
+                pts = int(float(item.get("points", 0) or 0))
+                if not n:
+                    continue
+                k = norm(n)
+                if k not in donations or pts > donations[k]["points"]:
+                    donations[k] = {"name": n, "points": pts}
 
+        elif kind == "VS":
+            if parsed.get("vs_type") and not vs_type:
+                vs_type = str(parsed["vs_type"]).upper()
+            for item in entries:
+                n = str(item.get("name", "")).strip()
+                pts = int(float(item.get("points", 0) or 0))
+                rk = int(item.get("rank", 999) or 999)
+                if not n:
+                    continue
+                k = norm(n)
+                if k not in vs_entries or pts > vs_entries[k]["points"]:
+                    vs_entries[k] = {"name": n, "points": pts, "rank": rk}
 
-# --- 4. APPLY RULES & BUILD POOLS ---
-def build_pools(extracted, members, excluded_league):
-    enriched = []
-    for item in extracted:
-        k = norm(item["name"])
-        if k in excluded_league:
-            print(f"Escluso per limite lega ({LEAGUE_LIMIT}): {item['name']}")
-            continue
-        info = members.get(k)
-        official_name = info["name"] if info else item["name"]
-        rank = info["rank"] if info else "R3"  # fallback se non trovato in ALLEATI
-        enriched.append({"name": official_name, "rank": rank, "points": item["points"]})
+        elif kind == "RANK_R2":
+            for item in entries:
+                n = str(item.get("name", "")).strip()
+                if n:
+                    r2_names.append(n)
 
-    enriched.sort(key=lambda x: x["points"], reverse=True)
-
-    # TRENO: solo R3/R4/R5, > 75.000, con riempimento fino a 14 in ordine decrescente
-    eligible_train = [p for p in enriched if p["rank"] in ("R3", "R4", "R5")]
-    train_pool = [p for p in eligible_train if p["points"] > TRAIN_THRESHOLD]
-
-    if len(train_pool) < MIN_TRAIN_POOL:
-        below = [p for p in eligible_train if p["points"] <= TRAIN_THRESHOLD]
-        needed = MIN_TRAIN_POOL - len(train_pool)
-        train_pool.extend(below[:needed])
-
-    train_names = [p["name"] for p in train_pool]
-    train_set = {norm(n) for n in train_names}
-
-    # VIP: 50.000 - 74.999 (escludendo chi è già nel pool TRENO)
-    vip_names = [
-        p["name"]
-        for p in enriched
-        if VIP_MIN <= p["points"] < TRAIN_THRESHOLD and norm(p["name"]) not in train_set
-    ]
-
-    return train_names, vip_names
-
-
-# --- 5. WRITE DRAFT TO FIRESTORE ---
-def push_draft_to_firestore(train_names, vip_names):
-    draws_ref = db.collection("draws")
-    existing = list(draws_ref.where("status", "==", "DRAFT").limit(1).stream())
-
-    payload = {
-        "status": "DRAFT",
-        "trainCandidates": train_names,
-        "vipCandidates": vip_names,
-        "trainCount": 7,
-        "trainReserveCount": 5,
-        "vipCount": 7,
-        "vipReserveCount": 5,
-        "replayHours": 6,
-        "stepSeconds": 2,
-        "updatedAt": firestore.SERVER_TIMESTAMP,
-    }
-
-    if existing:
-        existing[0].reference.update(payload)
-        print(f"Bozza DRAFT aggiornata ({existing[0].id}).")
-    else:
-        payload["createdAt"] = firestore.SERVER_TIMESTAMP
-        _, ref = draws_ref.add(payload)
-        print(f"Nuova bozza DRAFT creata ({ref.id}).")
-
-
-if __name__ == "__main__":
-    members, excluded_league = load_alliance_data()
-    extracted = extract_donations_from_drive()
-    print(f"DEBUG - Membri da Sheet ({len(members)}):", list(members.keys())[:10])
-    print(f"DEBUG - Esclusi lega ({len(excluded_league)}):", excluded_league)
-    print(f"DEBUG - Estratti da Gemini ({len(extracted)}):", extracted[:10])
-    train_names, vip_names = build_pools(extracted, members, excluded_league)
-    print(f"Train candidates ({len(train_names)}): {train_names}")
-    print(f"VIP candidates ({len(vip_names)}): {vip_names}")
-    push_draft_to_firestore(train_names, vip_names)
+    vs_list = sorted(vs_entries.values(), key=lambda x: (-x["points"], x["rank"]))
+    return list(donations.values()), vs_list, vs_type, r2_names
