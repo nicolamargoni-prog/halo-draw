@@ -196,6 +196,9 @@ def push_draft_to_firestore(train_names, vip_names):
 if __name__ == "__main__":
     members, excluded_league = load_alliance_data()
     extracted = extract_donations_from_drive()
+    print(f"DEBUG - Membri da Sheet ({len(members)}):", list(members.keys())[:10])
+    print(f"DEBUG - Esclusi lega ({len(excluded_league)}):", excluded_league)
+    print(f"DEBUG - Estratti da Gemini ({len(extracted)}):", extracted[:10])
     train_names, vip_names = build_pools(extracted, members, excluded_league)
     print(f"Train candidates ({len(train_names)}): {train_names}")
     print(f"VIP candidates ({len(vip_names)}): {vip_names}")
