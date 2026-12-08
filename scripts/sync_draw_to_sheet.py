@@ -3,8 +3,11 @@ import json
 import gspread
 from google.oauth2.service_account import Credentials
 from google.cloud import firestore
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 SHEET_ID = os.environ["SHEET_ID"].strip()
+DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"].strip()
 GCP_SA_KEY = json.loads(os.environ["GCP_SA_KEY"])
 FORCE_SYNC = os.environ.get("FORCE_SYNC", "false").lower() == "true"
 
@@ -16,6 +19,7 @@ SCOPES = [
 creds = Credentials.from_service_account_info(GCP_SA_KEY, scopes=SCOPES)
 gc = gspread.authorize(creds)
 db = firestore.Client(credentials=creds, project=GCP_SA_KEY["project_id"])
+drive_service = build("drive", "v3", credentials=creds)
 
 
 def get_latest_completed_draw():
@@ -50,7 +54,6 @@ def find_next_empty_week(rows):
                     is_empty = False
                     break
             if is_empty:
-                # Restituisce numero riga 1-based su Google Sheets e etichetta settimana
                 return i + 1, col_a, week_slice
     return None, None, None
 
@@ -79,6 +82,32 @@ def pick_seven(primary, reserves, used_lower, label):
     return chosen
 
 
+def cleanup_drive_screenshots():
+    """Sposta nel cestino gli screenshot nella cartella Donazioni (o li rimuove dalla cartella se non di proprietà del Service Account)."""
+    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
+    files = drive_service.files().list(q=q, fields="files(id, name)").execute().get("files", [])
+
+    if not files:
+        print("Nessuno screenshot da pulire su Drive.")
+        return
+
+    for f in files:
+        fid, fname = f["id"], f["name"]
+        try:
+            drive_service.files().update(fileId=fid, body={"trashed": True}).execute()
+            print(f"Spostato nel cestino: {fname}")
+        except HttpError as e:
+            # Su Google Drive personale solo il proprietario può cestinare un file:
+            # in quel caso lo rimuoviamo dalla cartella Donazioni così non viene riletto.
+            if e.resp.status == 403:
+                drive_service.files().update(
+                    fileId=fid, removeParents=DRIVE_FOLDER_ID
+                ).execute()
+                print(f"Rimosso dalla cartella Donazioni (non cestinabile da Editor): {fname}")
+            else:
+                raise
+
+
 def main():
     doc_id, draw = get_latest_completed_draw()
     print(f"Ultima estrazione COMPLETED trovata: {doc_id}")
@@ -97,7 +126,6 @@ def main():
 
     print(f"Settimana target trovata: {week_label} (righe {start_row}-{start_row + 6})")
 
-    # Raccoglie i nomi già presenti in Fascia 1 (colonne C e D) per evitare doppioni
     used_lower = set()
     for r in week_slice:
         for idx in (2, 3):
@@ -117,17 +145,18 @@ def main():
         "VIP 2",
     )
 
-    # Prepara blocco 7x2 per colonne E e F
     values = [[t, v] for t, v in zip(train_list, vip_list)]
     cell_range = f"E{start_row}:F{start_row + 6}"
     ws.update(range_name=cell_range, values=values)
 
-    # Segna il documento come sincronizzato su Firestore
     db.collection("draws").document(doc_id).update({"syncedToSheet": True})
 
     print(f"Aggiornato {cell_range} con successo!")
     for idx, (t, v) in enumerate(values, 1):
         print(f"  Giorno {idx}: TRENO 2 = {t} | VIP 2 = {v}")
+
+    # Pulizia finale degli screenshot su Drive
+    cleanup_drive_screenshots()
 
 
 if __name__ == "__main__":
