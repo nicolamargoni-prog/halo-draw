@@ -829,7 +829,17 @@
           completedAt: serverTimestamp()
         });
         activeDraftId = null;
-        document.getElementById("mgr-status").textContent = "Draw completed & locked!";
+        document.getElementById("mgr-status").textContent = "Draw completed & locked! Avvio sync su Google Sheet...";
+        fetch("/.netlify/functions/trigger-sync", { method: "POST" })
+          .then((r) => {
+            document.getElementById("mgr-status").textContent = r.ok
+              ? "Draw completed & Google Sheet sync avviato!"
+              : `Draw completed, ma errore sync (${r.status}).`;
+          })
+          .catch((err) => {
+            console.error("Errore avvio sync:", err);
+            document.getElementById("mgr-status").textContent = "Draw completed, ma errore di rete nel sync.";
+          });
       }
     }, stepS * 1000);
   };
