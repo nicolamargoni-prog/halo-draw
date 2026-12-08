@@ -341,10 +341,15 @@
   const app = initializeApp(firebaseConfig);
   const db = getFirestore(app);
   const auth = getAuth(app);
-
+     document.getElementById("txt-train").value = "";
+     document.getElementById("txt-vip").value = "";
+     document.getElementById("file-train").value = "";
+     document.getElementById("file-vip").value = "";
+     analyzePools();
   let currentUser = null;
   let allDraws = [];
   let activeDraftId = null;
+  
   let replayTimer = null;
   let replaySkipped = false;
 
