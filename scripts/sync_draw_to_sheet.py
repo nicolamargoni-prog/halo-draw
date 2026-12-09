@@ -1,4 +1,3 @@
-import io
 import json
 import os
 import re
@@ -32,6 +31,28 @@ if not firebase_admin._apps:
 db = firestore.client()
 
 
+def norm(name: str) -> str:
+    return re.sub(r"\s+", " ", str(name).strip()).lower()
+
+
+def load_font(size: int, bold: bool = False):
+    paths = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ]
+    )
+    for p in paths:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
 def get_latest_completed_draw():
     draws_ref = db.collection("draws")
     docs = (
@@ -46,224 +67,295 @@ def get_latest_completed_draw():
 
 
 def upload_to_drive(file_path, file_name):
-    """Carica un'immagine su Google Drive nella cartella delle estrazioni."""
     media = MediaFileUpload(file_path, mimetype="image/png")
-    file_metadata = {
-        "name": file_name,
-        "parents": [DRIVE_FOLDER_ID]
-    }
-    file = drive_service.files().create(
-        body=file_metadata,
-        media_body=media,
-        fields="id, webViewLink"
-    ).execute()
-    print(f"File '{file_name}' caricato con successo su Drive. ID: {file['id']}")
-    return file["webViewLink"]
+    file_metadata = {"name": file_name, "parents": [DRIVE_FOLDER_ID]}
+    f = (
+        drive_service.files()
+        .create(body=file_metadata, media_body=media, fields="id, webViewLink")
+        .execute()
+    )
+    print(f"Uploaded '{file_name}' to Drive (ID: {f['id']})")
+    return f.get("webViewLink", "")
 
 
-# --- GENERAZIONE IMMAGINE 1: RISULTATI ESTRAZIONE (9:16 Phone) ---
+def pick_with_reserves(primary, reserves, blocked_set, count=7):
+    """Seleziona 'count' giocatori evitando chi è già presente in Fascia 1."""
+    chosen = []
+    used = set(blocked_set)
+    for name in list(primary) + list(reserves):
+        k = norm(name)
+        if not k or k in used:
+            continue
+        chosen.append(name)
+        used.add(k)
+        if len(chosen) == count:
+            break
+    while len(chosen) < count:
+        chosen.append("")
+    return chosen
+
+
+def parse_league_header(col_a_text: str) -> str:
+    # Es. "Lega 39 - Sett. 3/4" -> "LEAGUE 39 (W3/4)"
+    m = re.search(r"Lega\s*(\d+).*?(\d+/\d+)", col_a_text, re.IGNORECASE)
+    if m:
+        return f"LEAGUE {m.group(1)} (W{m.group(2)})"
+    m2 = re.search(r"Lega\s*(\d+)", col_a_text, re.IGNORECASE)
+    if m2:
+        return f"LEAGUE {m2.group(1)}"
+    return col_a_text.upper() if col_a_text else "WEEKLY LEAGUE"
+
+
+def short_dd_mm(date_str: str) -> str:
+    m = re.search(r"(\d{1,2})[/.-](\d{1,2})", date_str)
+    if m:
+        return f"{int(m.group(1)):02d}/{int(m.group(2)):02d}"
+    return date_str.strip()
+
+
+# --- IMAGE 1: OFFICIAL DRAW RESULTS (ENGLISH, MATCHING DARK STYLE) ---
 def generate_results_image(draw_data, out_path):
     W, H = 1080, 1920
-    img = Image.new("RGB", (W, H), "#0b1120")
+    img = Image.new("RGB", (W, H), "#090E1A")
     draw = ImageDraw.Draw(img)
 
-    # Griglia di background tactica
-    for x in range(0, W, 80):
-        draw.line([(x, 0), (x, H)], fill="#0d172e", width=1)
-    for y in range(0, H, 80):
-        draw.line([(0, y), (W, y)], fill="#0d172e", width=1)
+    f_title = load_font(52, bold=True)
+    f_sub = load_font(24, bold=False)
+    f_badge = load_font(22, bold=True)
+    f_sec = load_font(25, bold=True)
+    f_item = load_font(24, bold=True)
+    f_num = load_font(22, bold=True)
+    f_foot = load_font(19, bold=False)
 
-    # Font di sistema / fallbacks
-    try:
-        f_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 60)
-        f_subtitle = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
-        f_section = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 24)
-        f_item = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 22)
-        f_small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
-    except Exception:
-        f_title = f_subtitle = f_section = f_item = f_small = ImageFont.load_default()
-
-    # Header
-    draw.rounded_rectangle([400, 35, 680, 65], radius=6, fill="#131c31", outline="#24324d", width=2)
-    draw.text((540, 50), "★ HALO ALLIANCE ★", fill="#94a3b8", font=f_small, anchor="mm")
-    draw.text((540, 110), "HALO", fill="#ffffff", font=f_title, anchor="mm")
-    draw.text((540, 160), "WEEKLY TRAIN & VIP DRAW", fill="#3b82f6", font=f_subtitle, anchor="mm")
-    draw.text((540, 195), "RISULTATI UFFICIALI ESTREZIONE", fill="#f8fafc", font=f_subtitle, anchor="mm")
-    
     date_str = datetime.now().strftime("%d/%m/%Y")
-    draw.rounded_rectangle([390, 225, 690, 255], radius=6, fill="#10b981", outline="#047857", width=1)
-    draw.text((540, 240), f"STATUS: COMPLETED • {date_str}", fill="#ffffff", font=f_small, anchor="mm")
+
+    # Header card with top blue accent bar
+    draw.rounded_rectangle([32, 24, W - 32, 200], radius=18, fill="#10182B", outline="#24324D", width=2)
+    draw.rectangle([32, 24, W - 32, 34], fill="#38BDF8")
+
+    draw.text((64, 66), "OFFICIAL DRAW RESULTS", fill="#FFFFFF", font=f_title, anchor="lm")
+    draw.text((64, 134), f"HALO ALLIANCE  •  {date_str}", fill="#94A3B8", font=f_sub, anchor="lm")
+
+    # Status pill
+    draw.rounded_rectangle([W - 280, 56, W - 64, 108], radius=12, fill="#059669", outline="#10B981", width=2)
+    draw.text((W - 172, 82), "COMPLETED", fill="#FFFFFF", font=f_badge, anchor="mm")
 
     sections = [
-        ("TRAIN DRIVERS (7 WINNERS)", draw_data.get("trainDrivers", []), "#3b82f6", 280),
-        ("TRAIN RESERVES (5 RESERVES)", draw_data.get("trainReserves", []), "#60a5fa", 685),
-        ("VIP WINNERS (7 WINNERS)", draw_data.get("vipWinners", []), "#10b981", 1025),
-        ("VIP RESERVES (5 RESERVES)", draw_data.get("vipReserves", []), "#34d399", 1430),
+        ("TRAIN DRIVERS", draw_data.get("trainDrivers", []), "#38BDF8", "#BAE6FD", 228),
+        ("TRAIN RESERVES", draw_data.get("trainReserves", []), "#6366F1", "#C7D2FE", 650),
+        ("VIP WINNERS", draw_data.get("vipWinners", []), "#FBBF24", "#FDE68A", 990),
+        ("VIP RESERVES", draw_data.get("vipReserves", []), "#F59E0B", "#FCD34D", 1412),
     ]
 
-    for title, items, color, y_top in sections:
-        box_h = 55 + max(len(items), 1) * 42 + 20
-        # Card background
-        draw.rounded_rectangle([60, y_top, W - 60, y_top + box_h], radius=14, fill="#131c31", outline="#24324d", width=2)
-        # Accent bar
-        draw.rounded_rectangle([60, y_top, 85, y_top + 45], radius=6, fill=color)
-        draw.text((95, y_top + 22), title, fill="#ffffff", font=f_section, anchor="lm")
-        
-        y_curr = y_top + 60
-        for i, name in enumerate(items):
-            draw.text((95, y_curr), f"#{i+1}", fill=color, font=f_item, anchor="lm")
-            draw.text((150, y_curr), name, fill="#ffffff", font=f_item, anchor="lm")
-            draw.text((W - 100, y_curr), "✓", fill=color, font=f_item, anchor="rm")
-            y_curr += 42
-        if not items:
-            draw.text((95, y_curr), "Nessun partecipante", fill="#94a3b8", font=f_item, anchor="lm")
+    for title, items, accent, text_col, y_top in sections:
+        row_h = 46
+        box_h = 68 + max(len(items), 1) * row_h + 14
+        draw.rounded_rectangle([32, y_top, W - 32, y_top + box_h], radius=16, fill="#10182B", outline="#24324D", width=2)
 
-    # Footer
-    draw.text((540, H - 55), "HALO ALLIANCE — OFFICIAL RECORD", fill="#94a3b8", font=f_small, anchor="mm")
-    draw.text((540, H - 35), f"GENERATO AUTOMATICAMENTE IL {date_str} • SYNC GOOGLE SHEETS", fill="#64748b", font=f_small, anchor="mm")
+        # Left vertical indicator
+        draw.rounded_rectangle([52, y_top + 18, 60, y_top + 46], radius=4, fill=accent)
+        draw.text((76, y_top + 32), title, fill="#FFFFFF", font=f_sec, anchor="lm")
+        draw.text((W - 56, y_top + 32), f"{len(items)} PLAYERS", fill="#94A3B8", font=f_foot, anchor="rm")
+        draw.line([(52, y_top + 60), (W - 52, y_top + 60)], fill="#1E293B", width=2)
+
+        y_curr = y_top + 86
+        for i, name in enumerate(items):
+            draw.text((64, y_curr), f"#{i + 1}", fill=accent, font=f_num, anchor="lm")
+            draw.text((130, y_curr), str(name), fill=text_col, font=f_item, anchor="lm")
+            if i < len(items) - 1:
+                draw.line([(52, y_curr + 23), (W - 52, y_curr + 23)], fill="#172033", width=1)
+            y_curr += row_h
+
+    # Footer card
+    draw.rounded_rectangle([32, H - 115, W - 32, H - 28], radius=14, fill="#10182B", outline="#24324D", width=2)
+    draw.text((W // 2, H - 84), "All 19:00-20:00 CET Slots  •  Donation Draw", fill="#FBBF24", font=f_badge, anchor="mm")
+    draw.text((W // 2, H - 50), "Generated automatically  |  Synced to Google Sheets", fill="#94A3B8", font=f_foot, anchor="mm")
 
     img.save(out_path, "PNG")
-    print(f"Immagine Risultati generata in {out_path}")
+    print(f"Results image generated: {out_path}")
 
 
-# --- GENERAZIONE IMMAGINE 2: CALENDARIO PER TELEFONO (9:16 Phone) ---
-def generate_calendar_image(sheet_rows, draw_data, out_path):
+# --- IMAGE 2: WEEKLY TRAIN & VIP SCHEDULE (1:1 MATCH WITH MOBILE_V2) ---
+def generate_calendar_image(week_rows, league_label, mode_label, out_path):
     W, H = 1080, 1920
-    img = Image.new("RGB", (W, H), "#0b1120")
+    img = Image.new("RGB", (W, H), "#090E1A")
     draw = ImageDraw.Draw(img)
 
-    for x in range(0, W, 80):
-        draw.line([(x, 0), (x, H)], fill="#0d172e", width=1)
-    for y in range(0, H, 80):
-        draw.line([(0, y), (W, y)], fill="#0d172e", width=1)
+    f_title = load_font(54, bold=True)
+    f_sub = load_font(25, bold=False)
+    f_mode = load_font(25, bold=True)
+    f_slot_note = load_font(20, bold=True)
+    f_col_hdr = load_font(22, bold=True)
+    f_day = load_font(26, bold=True)
+    f_pill = load_font(20, bold=True)
+    f_time = load_font(23, bold=False)
+    f_name = load_font(27, bold=True)
+    f_foot_b = load_font(23, bold=True)
+    f_foot = load_font(20, bold=False)
 
-    try:
-        f_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 55)
-        f_sub = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 24)
-        f_day = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 22)
-        f_slot = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 19)
-        f_small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 15)
-    except Exception:
-        f_title = f_sub = f_day = f_slot = f_small = ImageFont.load_default()
+    # Date range from first and last day of week
+    d_start = short_dd_mm(week_rows[0][1]) if len(week_rows[0]) > 1 else ""
+    d_end = short_dd_mm(week_rows[-1][1]) if len(week_rows[-1]) > 1 else ""
+    year_str = datetime.now().strftime("%Y")
+    date_range = f"{d_start} - {d_end}/{year_str}" if d_start and d_end else year_str
+    league_en = parse_league_header(league_label)
+    mode_up = (mode_label or "PUSH").upper()
 
-    draw.text((540, 50), "★ HALO ALLIANCE ★", fill="#94a3b8", font=f_small, anchor="mm")
-    draw.text((540, 105), "HALO", fill="#ffffff", font=f_title, anchor="mm")
-    draw.text((540, 155), "CALENDARIO SETTIMANALE TRENI & VIP", fill="#3b82f6", font=f_sub, anchor="mm")
-    draw.text((540, 190), "PIANIFICAZIONE ORARI E PILOTI • TELEFONO", fill="#f8fafc", font=f_sub, anchor="mm")
+    # 1. HEADER CARD (with top orange accent line)
+    draw.rounded_rectangle([32, 24, W - 32, 206], radius=18, fill="#10182B", outline="#24324D", width=2)
+    draw.rectangle([32, 24, W - 32, 34], fill="#F59E0B")
 
-    # Estrae schedule reale dalla settimana corrente di CALENDARIO
-    days_data = [
-        ("LUNEDÌ", "LUN", "#3b82f6", "Rotazione R4/R5"),
-        ("MARTEDÌ", "MAR", "#3b82f6", "Rotazione R4/R5"),
-        ("MERCOLEDÌ", "MER", "#3b82f6", "Rotazione R4/R5"),
-        ("GIOVEDÌ", "GIO • VS PUSH", "#f59e0b", "VS Treno 1 / VIP 1"),
-        ("VENERDÌ", "VEN • VS PUSH", "#f59e0b", "VS Treno 1 / VIP 1"),
-        ("SABATO", "SAB • VS ECO", "#10b981", "VS Treno 1 / VIP 1"),
-        ("DOMENICA", "DOM • VS PUSH", "#f59e0b", "VS Treno 1 / VIP 1"),
-    ]
+    draw.text((64, 88), "WEEKLY TRAIN & VIP", fill="#FFFFFF", font=f_title, anchor="lm")
+    draw.text((64, 144), f"{date_range}  •  {league_en}", fill="#94A3B8", font=f_sub, anchor="lm")
 
-    # Trova blocco settimana corrente
-    t_drivers = draw_data.get("trainDrivers", [])
-    v_winners = draw_data.get("vipWinners", [])
+    # Mode badge (PUSH = amber, ECO = green)
+    mode_fill = "#D97706" if mode_up == "PUSH" else "#059669"
+    mode_out = "#FBBF24" if mode_up == "PUSH" else "#34D399"
+    draw.rounded_rectangle([W - 275, 58, W - 62, 114], radius=12, fill=mode_fill, outline=mode_out, width=2)
+    draw.text((W - 168, 86), f"MODE: {mode_up}", fill="#FFFFFF", font=f_mode, anchor="mm")
+    draw.text((W - 168, 144), "Slot 1: 14-15 CET", fill="#FBBF24", font=f_slot_note, anchor="mm")
 
-    y_start = 225
-    box_h = 135
+    # 2. COLUMN HEADER BAR
+    draw.rounded_rectangle([32, 228, W - 32, 282], radius=12, fill="#131C31", outline="#24324D", width=2)
+    draw.text((60, 255), "TIME (CET)", fill="#CBD5E1", font=f_col_hdr, anchor="lm")
+    draw.text((285, 255), "TRAIN", fill="#38BDF8", font=f_col_hdr, anchor="lm")
+    draw.text((685, 255), "VIP", fill="#FBBF24", font=f_col_hdr, anchor="lm")
+
+    # 3. 7 DAY CARDS
+    day_names = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
+    y_start = 300
+    card_h = 196
     gap = 18
 
-    for idx, (day_name, tag, color, slot1_desc) in enumerate(days_data):
-        y_curr = y_start + idx * (box_h + gap)
-        draw.rounded_rectangle([60, y_curr, W - 60, y_curr + box_h], radius=12, fill="#131c31", outline="#24324d", width=2)
-        
-        # Day Tag
-        draw.rounded_rectangle([75, y_curr + 12, 115, y_curr + 38], radius=4, fill=color)
-        draw.text((95, y_curr + 25), tag[:3], fill="#ffffff", font=f_small, anchor="mm")
-        draw.text((130, y_curr + 25), day_name, fill="#ffffff", font=f_day, anchor="lm")
-        
-        # Se ci sono info nel draw o fittizie
-        t1 = t_drivers[idx] if idx < len(t_drivers) else "—"
-        v1 = v_winners[idx] if idx < len(v_winners) else "—"
-        t2 = t_drivers[(idx + 1) % len(t_drivers)] if idx < len(t_drivers) else "—"
-        v2 = v_winners[(idx + 1) % len(v_winners)] if idx < len(v_winners) else "—"
+    for idx in range(7):
+        row = week_rows[idx] if idx < len(week_rows) else []
+        d_short = short_dd_mm(row[1]) if len(row) > 1 else ""
+        t1 = row[2].strip() if len(row) > 2 else "—"
+        v1 = row[3].strip() if len(row) > 3 else "—"
+        t2 = row[4].strip() if len(row) > 4 else "—"
+        v2 = row[5].strip() if len(row) > 5 else "—"
 
-        draw.text((85, y_curr + 62), "Slot 1 (14:00)", fill=color, font=f_slot, anchor="lm")
-        draw.text((250, y_curr + 62), f"{slot1_desc}: {t1} (Treno) • {v1} (VIP)", fill="#f8fafc", font=f_slot, anchor="lm")
+        is_r4 = idx < 3
+        bar_col = "#6366F1" if is_r4 else "#F59E0B"
+        pill_bg = "#1E1B4B" if is_r4 else "#3B2406"
+        pill_out = "#818CF8" if is_r4 else "#F59E0B"
+        pill_txt_col = "#E0E7FF" if is_r4 else "#FDE68A"
+        pill_text = "14-15: R4/R5" if is_r4 else "14-15: VS"
 
-        draw.text((85, y_curr + 100), "Slot 2 (19:00)", fill="#34d399", font=f_slot, anchor="lm")
-        draw.text((250, y_curr + 100), f"Donazioni: {t2} (Treno) • {v2} (VIP)", fill="#f8fafc", font=f_slot, anchor="lm")
+        y = y_start + idx * (card_h + gap)
+        draw.rounded_rectangle([32, y, W - 32, y + card_h], radius=16, fill="#10182B", outline="#24324D", width=2)
 
-    # Regole operative in fondo
-    y_foot = y_start + 7 * (box_h + gap) + 5
-    draw.rounded_rectangle([60, y_foot, W - 60, y_foot + 145], radius=12, fill="#0f172a", outline="#24324d", width=2)
-    draw.text((540, y_foot + 25), "★ REGOLE OPERATIVE ★", fill="#f59e0b", font=f_sub, anchor="mm")
-    draw.text((540, y_foot + 58), "Slot 1 (14:00): Rotazione R4/R5 (Lun-Mer) | VS Settimanale (Gio-Dom)", fill="#94a3b8", font=f_small, anchor="mm")
-    draw.text((540, y_foot + 85), "Slot 2 (19:00): Estrazione Donazioni (Lun-Dom)", fill="#94a3b8", font=f_small, anchor="mm")
-    draw.text((540, y_foot + 112), "Ritardo max 60 min (15:00 / 20:00) -> subentra riserva R4", fill="#fca5a5", font=f_small, anchor="mm")
+        # Day header row
+        draw.rounded_rectangle([50, y + 16, 58, y + 44], radius=4, fill=bar_col)
+        draw.text((74, y + 30), f"{day_names[idx]} {d_short}", fill="#FFFFFF", font=f_day, anchor="lm")
 
-    # Footer
-    draw.text((540, H - 40), "HALO ALLIANCE • GENERATO AUTOMATICAMENTE", fill="#64748b", font=f_small, anchor="mm")
+        # Right pill
+        pill_w = 152 if is_r4 else 122
+        draw.rounded_rectangle([W - 50 - pill_w, y + 13, W - 50, y + 47], radius=10, fill=pill_bg, outline=pill_out, width=2)
+        draw.text((W - 50 - pill_w // 2, y + 30), pill_text, fill=pill_txt_col, font=f_pill, anchor="mm")
+
+        # Divider 1
+        draw.line([(48, y + 58), (W - 48, y + 58)], fill="#1E293B", width=2)
+
+        # Slot 1 row (14:00-15:00)
+        draw.text((60, y + 92), "14:00-15:00", fill="#94A3B8", font=f_time, anchor="lm")
+        draw.text((285, y + 92), t1 or "—", fill="#FFFFFF", font=f_name, anchor="lm")
+        draw.text((685, y + 92), v1 or "—", fill="#FDE68A", font=f_name, anchor="lm")
+
+        # Divider 2
+        draw.line([(48, y + 125), (W - 48, y + 125)], fill="#172033", width=1)
+
+        # Slot 2 row (19:00-20:00)
+        draw.text((60, y + 159), "19:00-20:00", fill="#94A3B8", font=f_time, anchor="lm")
+        draw.text((285, y + 159), t2 or "—", fill="#BAE6FD", font=f_name, anchor="lm")
+        draw.text((685, y + 159), v2 or "—", fill="#FCD34D", font=f_name, anchor="lm")
+
+    # 4. FOOTER CARD
+    y_foot = y_start + 7 * (card_h + gap) + 4
+    draw.rounded_rectangle([32, y_foot, W - 32, H - 24], radius=14, fill="#10182B", outline="#24324D", width=2)
+    cy = (y_foot + H - 24) // 2
+    draw.text((W // 2, cy - 18), "Deadlines: 15:00 CET (Slot 1)  •  20:00 CET (Slot 2)", fill="#FBBF24", font=f_foot_b, anchor="mm")
+    draw.text((W // 2, cy + 18), "No-show = Slot forfeited to R4  |  All 19:00-20:00 = Donation Draw", fill="#94A3B8", font=f_foot, anchor="mm")
 
     img.save(out_path, "PNG")
-    print(f"Immagine Calendario generata in {out_path}")
+    print(f"Weekly Schedule image generated: {out_path}")
 
 
 # --- MAIN PIPELINE ---
 def main():
     doc_id, draw = get_latest_completed_draw()
     if not draw:
-        print("Nessuna estrazione completata trovata in Firestore.")
+        print("No completed draw found in Firestore. Exiting cleanly.")
         return
 
     sh = gc.open_by_key(SHEET_ID)
     ws = sh.worksheet("CALENDARIO")
     rows = ws.get_all_values()
 
-    # 1. Trova riga della settimana target
-    target_row = None
+    # 1. Trova la prima settimana con Fascia 2 (col E/F) vuota
+    target_idx = None
     for i, r in enumerate(rows):
         val = r[0].strip() if r else ""
-        if val.startswith("Lega ") and not (rows[i+3][4].strip() if len(rows[i+3]) > 4 else ""):
-            target_row = i + 1
-            break
+        if val.startswith("Lega ") and i + 6 < len(rows):
+            e_empty = all(not (rows[i + d][4].strip() if len(rows[i + d]) > 4 else "") for d in range(7))
+            if e_empty:
+                target_idx = i
+                break
 
-    if not target_row:
-        # Fallback sulla prima settimana libera o ultima
-        for i, r in enumerate(rows):
-            if r and r[0].startswith("Lega "):
-                target_row = i + 1
+    if target_idx is None:
+        print("No empty week found in CALENDARIO for Slot 2.")
+        return
 
-    t_drivers = draw.get("trainDrivers", [])
-    v_winners = draw.get("vipWinners", [])
+    # 2. Raccogli chi è già in Fascia 1 (col C e D) questa settimana per evitare doppioni
+    week_rows = [list(rows[target_idx + d]) for d in range(7)]
+    slot1_used = set()
+    for wr in week_rows:
+        for col_i in (2, 3):
+            if len(wr) > col_i and wr[col_i].strip():
+                slot1_used.add(norm(wr[col_i]))
 
-    # 2. Scrivi su Google Sheets
-    print(f"Scrittura estrazione su CALENDARIO alla riga {target_row}...")
-    batch_vals = []
+    t_final = pick_with_reserves(draw.get("trainDrivers", []), draw.get("trainReserves", []), slot1_used, 7)
+    v_final = pick_with_reserves(
+        draw.get("vipWinners", []),
+        draw.get("vipReserves", []),
+        slot1_used | {norm(x) for x in t_final if x},
+        7,
+    )
+
+    # 3. Aggiorna CALENDARIO (Col E e F)
+    target_row_1based = target_idx + 1
+    batch_vals = [[t_final[d], v_final[d]] for d in range(7)]
+    ws.update(range_name=f"E{target_row_1based}:F{target_row_1based + 6}", values=batch_vals)
+    print(f"Updated CALENDARIO rows E{target_row_1based}:F{target_row_1based + 6}.")
+
+    # Aggiorna week_rows in memoria per disegnare l'immagine con i dati completi
     for d in range(7):
-        t_name = t_drivers[d] if d < len(t_drivers) else ""
-        v_name = v_winners[d] if d < len(v_winners) else ""
-        batch_vals.append([t_name, v_name])
+        while len(week_rows[d]) < 7:
+            week_rows[d].append("")
+        week_rows[d][4] = t_final[d]
+        week_rows[d][5] = v_final[d]
 
-    ws.update(range_name=f"E{target_row}:F{target_row+6}", values=batch_vals)
-    print("Google Sheet aggiornato con successo.")
+    league_label = week_rows[0][0].strip()
+    mode_label = week_rows[0][6].strip() or "PUSH"
 
-    # 3. Generazione automatica Immagini
-    res_path = "HALO_Risultati_Estrazione.png"
-    cal_path = "HALO_Calendario_Telefono.png"
-    
+    # 4. Genera le 2 immagini in inglese
+    res_path = "HALO_Draw_Results.png"
+    cal_path = "HALO_Weekly_Schedule.png"
     generate_results_image(draw, res_path)
-    generate_calendar_image(rows, draw, cal_path)
+    generate_calendar_image(week_rows, league_label, mode_label, cal_path)
 
-    # 4. Upload su Google Drive
+    # 5. Upload su Google Drive
     date_str = datetime.now().strftime("%Y-%m-%d")
-    upload_to_drive(res_path, f"HALO_Estrazione_Risultati_{date_str}.png")
-    upload_to_drive(cal_path, f"HALO_Calendario_Telefono_{date_str}.png")
+    upload_to_drive(res_path, f"HALO_Draw_Results_{date_str}.png")
+    upload_to_drive(cal_path, f"HALO_Weekly_Schedule_{date_str}.png")
 
-    # 5. Pulizia della cartella Drive dagli screenshot temporanei
+    # 6. Pulizia screenshot temporanei (senza toccare le grafiche HALO_)
     q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
     files = drive_service.files().list(q=q, fields="files(id, name)").execute().get("files", [])
     for f in files:
-        if "HALO_" not in f["name"]:  # non cancellare le grafiche appena create
+        if not f["name"].startswith("HALO_"):
             drive_service.files().update(fileId=f["id"], body={"trashed": True}).execute()
-            print(f"Screenshot temporaneo rimosso: {f['name']}")
+            print(f"Moved temporary screenshot to trash: {f['name']}")
 
 
 if __name__ == "__main__":
