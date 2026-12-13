@@ -94,7 +94,7 @@ def upload_to_drive(file_path, file_name):
 
 
 def pick_with_reserves(primary, reserves, blocked_set, count=7):
-    """Seleziona 'count' giocatori evitando chi è già presente in Fascia 1."""
+    """Seleziona 'count' giocatori evitando chi è già bloccato."""
     chosen = []
     used = set(blocked_set)
     for name in list(primary) + list(reserves):
@@ -108,6 +108,16 @@ def pick_with_reserves(primary, reserves, blocked_set, count=7):
     while len(chosen) < count:
         chosen.append("")
     return chosen
+
+
+def extract_vs_ranked_names(draw_data):
+    """Restituisce i nomi di vsEntries ordinati per rank crescente."""
+    entries = draw_data.get("vsEntries") or []
+    sorted_entries = sorted(
+        [e for e in entries if isinstance(e, dict) and str(e.get("name", "")).strip()],
+        key=lambda x: x.get("rank", 999999),
+    )
+    return [str(e["name"]).strip() for e in sorted_entries]
 
 
 def parse_league_header(col_a_text: str) -> str:
@@ -286,10 +296,7 @@ def main():
         print("No completed draw found in Firestore. Exiting cleanly.")
         return
 
-    print(f"Loaded draw {doc_id} keys: {list(draw.keys())}")
-    for k, v in draw.items():
-        if any(tag in k.lower() for tag in ("vs", "winner", "vip", "train")):
-            print(f"  {k}: {v}")
+    print(f"Loaded draw {doc_id} (vsType={draw.get('vsType')})")
 
     sh = gc.open_by_key(SHEET_ID)
     ws = sh.worksheet("CALENDARIO")
@@ -309,50 +316,74 @@ def main():
         print("No empty week found in CALENDARIO for Slot 2.")
         return
 
-    # 2. Raccogli chi è già in Fascia 1 (col C e D) questa settimana per evitare doppioni
     week_rows = [list(rows[target_idx + d]) for d in range(7)]
-    slot1_used = set()
-    for wr in week_rows:
-        for col_i in (2, 3):
-            if len(wr) > col_i and wr[col_i].strip():
-                slot1_used.add(norm(wr[col_i]))
-
-    t_final = pick_with_reserves(draw.get("trainDrivers", []), draw.get("trainReserves", []), slot1_used, 7)
-    v_final = pick_with_reserves(
-        draw.get("vipWinners", []),
-        draw.get("vipReserves", []),
-        slot1_used | {norm(x) for x in t_final if x},
-        7,
-    )
-
-    # 3. Aggiorna CALENDARIO (Col E e F)
-    target_row_1based = target_idx + 1
-    batch_vals = [[t_final[d], v_final[d]] for d in range(7)]
-    ws.update(range_name=f"E{target_row_1based}:F{target_row_1based + 6}", values=batch_vals)
-    print(f"Updated CALENDARIO rows E{target_row_1based}:F{target_row_1based + 6}.")
-
-    # Aggiorna week_rows in memoria per disegnare l'immagine con i dati completi
     for d in range(7):
         while len(week_rows[d]) < 7:
             week_rows[d].append("")
+
+    # 2. Caso B per vincitori VS in Fascia 1 (Giovedì-Domenica -> d=3..6):
+    #    prima 4 posti Treno (col C), poi 4 posti VIP (col D), evitando chi è già in C/D (es. R4/R5 Lun-Mer).
+    vs_ranked = extract_vs_ranked_names(draw)
+    slot1_used = set()
+    for d in range(7):
+        for col_i in (2, 3):
+            if week_rows[d][col_i].strip():
+                slot1_used.add(norm(week_rows[d][col_i]))
+
+    vs_days = [3, 4, 5, 6]
+    vs_train = pick_with_reserves(vs_ranked, [], slot1_used, len(vs_days))
+    slot1_used |= {norm(x) for x in vs_train if x}
+    vs_vip = pick_with_reserves(vs_ranked, [], slot1_used, len(vs_days))
+
+    vs_updated = False
+    for idx_vs, d in enumerate(vs_days):
+        if vs_train[idx_vs] and not week_rows[d][2].strip():
+            week_rows[d][2] = vs_train[idx_vs]
+            vs_updated = True
+        if vs_vip[idx_vs] and not week_rows[d][3].strip():
+            week_rows[d][3] = vs_vip[idx_vs]
+            vs_updated = True
+
+    # 3. Calcola Fascia 2 (col E/F) evitando chi è ora presente in Fascia 1 (col C/D) della settimana
+    slot1_all = set()
+    for d in range(7):
+        for col_i in (2, 3):
+            if week_rows[d][col_i].strip():
+                slot1_all.add(norm(week_rows[d][col_i]))
+
+    t_final = pick_with_reserves(draw.get("trainDrivers", []), draw.get("trainReserves", []), slot1_all, 7)
+    v_final = pick_with_reserves(
+        draw.get("vipWinners", []),
+        draw.get("vipReserves", []),
+        slot1_all | {norm(x) for x in t_final if x},
+        7,
+    )
+
+    for d in range(7):
         week_rows[d][4] = t_final[d]
         week_rows[d][5] = v_final[d]
 
-    league_label = week_rows[0][0].strip()
-    mode_label = week_rows[0][6].strip() or "PUSH"
+    # 4. Aggiorna CALENDARIO (Col C:F per le 7 righe della settimana)
+    target_row_1based = target_idx + 1
+    batch_c_to_f = [[week_rows[d][2], week_rows[d][3], week_rows[d][4], week_rows[d][5]] for d in range(7)]
+    ws.update(range_name=f"C{target_row_1based}:F{target_row_1based + 6}", values=batch_c_to_f)
+    print(f"Updated CALENDARIO rows C{target_row_1based}:F{target_row_1based + 6} (VS updated={vs_updated}).")
 
-    # 4. Genera le 2 immagini in inglese
+    league_label = week_rows[0][0].strip()
+    mode_label = week_rows[0][6].strip() or draw.get("vsType") or "PUSH"
+
+    # 5. Genera le 2 immagini in inglese
     res_path = "HALO_Draw_Results.png"
     cal_path = "HALO_Weekly_Schedule.png"
     generate_results_image(draw, res_path)
     generate_calendar_image(week_rows, league_label, mode_label, cal_path)
 
-    # 5. Upload su Google Drive tramite OAuth
+    # 6. Upload su Google Drive tramite OAuth
     date_str = datetime.now().strftime("%Y-%m-%d")
     upload_to_drive(res_path, f"HALO_Draw_Results_{date_str}.png")
     upload_to_drive(cal_path, f"HALO_Weekly_Schedule_{date_str}.png")
 
-    # 6. Pulizia screenshot temporanei (senza toccare le grafiche HALO_)
+    # 7. Pulizia screenshot temporanei (senza toccare le grafiche HALO_)
     q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
     files = drive_service.files().list(q=q, fields="files(id, name)").execute().get("files", [])
     for f in files:
