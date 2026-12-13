@@ -3,3 +3,4 @@ google-api-python-client
 google-auth
 gspread
 google-genai
+Pillow
