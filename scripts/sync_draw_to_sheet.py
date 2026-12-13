@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 # --- CONFIG ---
 SA_INFO = json.loads(os.environ["GCP_SA_KEY"])
-DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"].strip()
+DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"].strip()  # Cartella "Donazioni"
 SHEET_ID = os.environ["SHEET_ID"].strip()
 
 SCOPES = [
@@ -25,7 +25,6 @@ SCOPES = [
 
 # --- INIT CLIENTS ---
 google_creds = service_account.Credentials.from_service_account_info(SA_INFO, scopes=SCOPES)
-drive_service = build("drive", "v3", credentials=google_creds)
 gc = gspread.authorize(google_creds)
 
 if not firebase_admin._apps:
@@ -40,21 +39,56 @@ def get_oauth_drive_service():
         token_uri="https://oauth2.googleapis.com/token",
         client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
         client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
-        scopes=["https://www.googleapis.com/auth/drive.file"],
+        scopes=["https://www.googleapis.com/auth/drive"],
     )
     return build("drive", "v3", credentials=oauth_creds)
 
 
-def resolve_parent_folder_id(folder_id: str) -> str:
-    try:
-        meta = drive_service.files().get(fileId=folder_id, fields="id, parents").execute()
-        parents = meta.get("parents") or []
-        if parents:
-            print(f"Resolved parent folder ID: {parents[0]}")
-            return parents[0]
-    except Exception as e:
-        print(f"Warning: could not resolve parent folder via SA ({e}). Using DRIVE_FOLDER_ID.")
+def get_parent_folder_id(oauth_drive, folder_id: str) -> str:
+    meta = oauth_drive.files().get(fileId=folder_id, fields="id, name, parents").execute()
+    parents = meta.get("parents") or []
+    if parents:
+        print(f"Parent folder resolved: {parents[0]} (parent of '{meta.get('name')}')")
+        return parents[0]
     return folder_id
+
+
+def get_or_create_subfolder(oauth_drive, parent_folder_id: str, subfolder_name: str = "Old") -> str:
+    safe_name = subfolder_name.replace("'", "\\'")
+    q = (
+        f"'{parent_folder_id}' in parents and name = '{safe_name}' "
+        f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    res = oauth_drive.files().list(q=q, fields="files(id, name)", pageSize=10).execute()
+    files = res.get("files", [])
+    if files:
+        return files[0]["id"]
+
+    created = (
+        oauth_drive.files()
+        .create(
+            body={
+                "name": subfolder_name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [parent_folder_id],
+            },
+            fields="id",
+        )
+        .execute()
+    )
+    print(f"Created subfolder '{subfolder_name}' inside {parent_folder_id} (ID: {created['id']})")
+    return created["id"]
+
+
+def move_file_to_folder(oauth_drive, file_id: str, dest_folder_id: str):
+    meta = oauth_drive.files().get(fileId=file_id, fields="parents").execute()
+    prev_parents = ",".join(meta.get("parents") or [])
+    oauth_drive.files().update(
+        fileId=file_id,
+        addParents=dest_folder_id,
+        removeParents=prev_parents,
+        fields="id, parents",
+    ).execute()
 
 
 def norm(name: str) -> str:
@@ -302,12 +336,17 @@ def main():
         print("No completed draw found in Firestore. Exiting cleanly.")
         return
 
-    print(f"Loaded draw {doc_id} (vsType={draw.get('vsType')})")
+    if draw.get("syncedToSheet") is True:
+        print(f"Draw {doc_id} already synced to Google Sheets. Skipping duplicate write.")
+        return
+
+    print(f"Processing draw {doc_id} (vsType={draw.get('vsType')})")
 
     sh = gc.open_by_key(SHEET_ID)
     ws = sh.worksheet("CALENDARIO")
     rows = ws.get_all_values()
 
+    # Trova la prima settimana (7 righe) con Fascia 2 (col E) vuota
     target_idx = None
     for i, r in enumerate(rows):
         val = r[0].strip() if r else ""
@@ -326,27 +365,27 @@ def main():
         while len(week_rows[d]) < 7:
             week_rows[d].append("")
 
+    # I primi 3 giorni (d=0,1,2 -> Lun-Mer) hanno la rotazione R4/R5 in C:D e restano intatti.
+    # Compiliamo i 4 giorni mancanti (d=3,4,5,6 -> Gio-Dom) in C:D con i vincitori VS (Caso B: 4 Treno poi 4 VIP).
     vs_ranked = extract_vs_ranked_names(draw)
-    slot1_used = set()
-    for d in range(7):
+    slot1_r4_used = set()
+    for d in (0, 1, 2):
         for col_i in (2, 3):
             if week_rows[d][col_i].strip():
-                slot1_used.add(norm(week_rows[d][col_i]))
+                slot1_r4_used.add(norm(week_rows[d][col_i]))
 
     vs_days = [3, 4, 5, 6]
-    vs_train = pick_with_reserves(vs_ranked, [], slot1_used, len(vs_days))
-    slot1_used |= {norm(x) for x in vs_train if x}
-    vs_vip = pick_with_reserves(vs_ranked, [], slot1_used, len(vs_days))
+    vs_train = pick_with_reserves(vs_ranked, [], slot1_r4_used, len(vs_days))
+    slot1_r4_used |= {norm(x) for x in vs_train if x}
+    vs_vip = pick_with_reserves(vs_ranked, [], slot1_r4_used, len(vs_days))
 
-    vs_updated = False
     for idx_vs, d in enumerate(vs_days):
-        if vs_train[idx_vs] and not week_rows[d][2].strip():
+        if vs_train[idx_vs]:
             week_rows[d][2] = vs_train[idx_vs]
-            vs_updated = True
-        if vs_vip[idx_vs] and not week_rows[d][3].strip():
+        if vs_vip[idx_vs]:
             week_rows[d][3] = vs_vip[idx_vs]
-            vs_updated = True
 
+    # Fascia 2 (col E/F): 7 giorni da estrazione evitando chi è presente in Fascia 1 (col C/D) della settimana
     slot1_all = set()
     for d in range(7):
         for col_i in (2, 3):
@@ -365,10 +404,17 @@ def main():
         week_rows[d][4] = t_final[d]
         week_rows[d][5] = v_final[d]
 
+    # Scrivi sul foglio:
+    # - C{r+3}:D{r+6} (solo i 4 giorni VS Gio-Dom, senza toccare i 3 giorni R4 Lun-Mer)
+    # - E{r}:F{r+6} (tutti i 7 giorni della Fascia 2)
     target_row_1based = target_idx + 1
-    batch_c_to_f = [[week_rows[d][2], week_rows[d][3], week_rows[d][4], week_rows[d][5]] for d in range(7)]
-    ws.update(range_name=f"C{target_row_1based}:F{target_row_1based + 6}", values=batch_c_to_f)
-    print(f"Updated CALENDARIO rows C{target_row_1based}:F{target_row_1based + 6} (VS updated={vs_updated}).")
+    vs_row_start = target_row_1based + 3
+    batch_vs = [[week_rows[d][2], week_rows[d][3]] for d in vs_days]
+    batch_slot2 = [[week_rows[d][4], week_rows[d][5]] for d in range(7)]
+
+    ws.update(range_name=f"C{vs_row_start}:D{target_row_1based + 6}", values=batch_vs)
+    ws.update(range_name=f"E{target_row_1based}:F{target_row_1based + 6}", values=batch_slot2)
+    print(f"Updated CALENDARIO: VS in C{vs_row_start}:D{target_row_1based + 6}, Draw in E{target_row_1based}:F{target_row_1based + 6}.")
 
     league_label = week_rows[0][0].strip()
     mode_label = week_rows[0][6].strip() or draw.get("vsType") or "PUSH"
@@ -378,46 +424,25 @@ def main():
     generate_results_image(draw, res_path)
     generate_calendar_image(week_rows, league_label, mode_label, cal_path)
 
+    # Upload nella cartella padre di Donazioni ("00. Last War") tramite OAuth
     oauth_drive = get_oauth_drive_service()
-    dest_folder_id = resolve_parent_folder_id(DRIVE_FOLDER_ID)
+    parent_folder_id = get_parent_folder_id(oauth_drive, DRIVE_FOLDER_ID)
     date_str = datetime.now().strftime("%Y-%m-%d")
-    upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", dest_folder_id)
-    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", dest_folder_id)
+    upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", parent_folder_id)
+    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", parent_folder_id)
 
-    try:
-        q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
-        files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
-        shots = [f for f in files if not f["name"].startswith("HALO_")]
-        if shots:
-            old_q = (
-                f"'{DRIVE_FOLDER_ID}' in parents and name = 'Old' "
-                f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-            )
-            old_list = oauth_drive.files().list(q=old_q, fields="files(id)").execute().get("files", [])
-            if old_list:
-                old_id = old_list[0]["id"]
-            else:
-                old_id = (
-                    oauth_drive.files()
-                    .create(
-                        body={
-                            "name": "Old",
-                            "mimeType": "application/vnd.google-apps.folder",
-                            "parents": [DRIVE_FOLDER_ID],
-                        },
-                        fields="id",
-                    )
-                    .execute()["id"]
-                )
-            for f in shots:
-                meta = oauth_drive.files().get(fileId=f["id"], fields="parents").execute()
-                prev = ",".join(meta.get("parents") or [])
-                oauth_drive.files().update(fileId=f["id"], addParents=old_id, removeParents=prev).execute()
-                print(f"Moved screenshot '{f['name']}' to Old.")
-        else:
-            print("No screenshots visible under drive.file scope to move to Old.")
-    except Exception as e:
-        print(f"Info: skipping screenshot move to Old under drive.file scope ({e}).")
+    # Sposta tutti gli screenshot in "Old" dentro "Donazioni" (creando "Old" se non esiste)
+    old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
+    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
+    files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
+    for f in files:
+        if not f["name"].startswith("HALO_"):
+            move_file_to_folder(oauth_drive, f["id"], old_folder_id)
+            print(f"Moved screenshot '{f['name']}' to Old.")
+
+    # Marca l'estrazione come sincronizzata per evitare doppi inserimenti se rilanciata
+    db.collection("draws").document(doc_id).update({"syncedToSheet": True, "syncedAt": firestore.SERVER_TIMESTAMP})
+    print(f"Marked draw {doc_id} as syncedToSheet=True.")
 
 
 if __name__ == "__main__":
