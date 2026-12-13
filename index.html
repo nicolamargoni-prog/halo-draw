@@ -95,6 +95,8 @@
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn.secondary { background: #1e293b; border: 1px solid var(--border); color: var(--text); }
     .btn.green { background: var(--green-dark); }
+    .btn.amber { background: #b45309; color: #fff; }
+    .btn.amber:hover { background: #92400e; }
     .btn.danger { background: rgba(239, 68, 68, 0.15); border: 1px solid var(--red); color: #fca5a5; }
     .btn.sm { padding: 6px 12px; font-size: 12px; }
 
@@ -143,6 +145,14 @@
       margin-top: 10px; padding: 10px 12px; border-radius: 8px;
       background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45);
       color: #fecaca; font-size: 13px;
+    }
+    .confirm-box {
+      margin-top: 12px; padding: 14px; border-radius: 10px;
+      background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.65);
+      color: #fef3c7; font-size: 13px;
+    }
+    .confirm-box .confirm-title {
+      font-weight: 800; color: #fbbf24; margin-bottom: 6px; font-size: 14px;
     }
     .reminder-box {
       margin: 12px 0 14px; padding: 12px 14px; border-radius: 10px;
@@ -271,9 +281,17 @@
         </p>
 
         <div class="reminder-box">
-          <div class="rem-title">📂 Cartella Google Drive: <code>00. Last War &gt; Donazioni</code></div>
+          <div class="rem-title">📂 Cartella Google Drive: <code>05 Personale &gt; 00. Last War &gt; Donazioni</code></div>
           <div>
-            Carica in <b>00. Last War &gt; Donazioni</b> tutti gli screenshot della settimana (<i>Donazioni settimanali</i> da 50.000+, classifica <i>VS</i> PUSH/ECO ed eventuale lista R2/R1). Verifica che tutti i file siano presenti e sincronizzati su Drive prima di premere <b>Carica da Drive</b>, per evitare di avviare l'elaborazione su un set incompleto.
+            Carica in <b>05 Personale &gt; 00. Last War &gt; Donazioni</b> tutti gli screenshot della settimana (<i>Donazioni settimanali</i> da 50.000+, classifica <i>VS</i> PUSH/ECO ed eventuale lista R2/R1). Verifica che tutti i file siano presenti e sincronizzati su Drive prima di premere <b>Carica da Drive</b>, per evitare di avviare l'elaborazione su un set incompleto.
+          </div>
+        </div>
+
+        <div style="margin-bottom:12px;">
+          <label>GitHub Token (salvato solo in questo browser, opzionale)</label>
+          <div style="display:flex; gap:8px;">
+            <input id="cfg-gh-token" type="password" placeholder="github_pat_... (permesso Actions: Read & Write)" />
+            <button id="btn-save-token" class="btn secondary sm" type="button">Salva</button>
           </div>
         </div>
 
@@ -324,6 +342,7 @@
           <div>Train/VIP Overlap: <b id="st-ovl">0</b></div>
         </div>
         <div id="validation-warnings"></div>
+        <div id="drive-check-box"></div>
 
         <div class="action-bar" style="justify-content:flex-start;">
           <button id="btn-load-drive" class="btn">Carica da Drive</button>
@@ -357,33 +376,49 @@
     appId: "1:953629815145:web:15d6ab78bde9569fcc0df8"
   };
 
-  // Configurazione GitHub Actions diretta (sostituisce le Netlify Functions)
   const GITHUB_OWNER = "nicolamargoni-prog";
   const GITHUB_REPO = "halo-draw";
   const GITHUB_BRANCH = "main";
-  // Opzionale: inserisci qui un Fine-Grained Token (permesso Actions: Read & Write sul repo halo-draw)
-  // Oppure lascia vuoto "" per avviare i workflow manualmente da GitHub -> Actions
-  const GITHUB_TOKEN = "";
+  const GH_TOKEN_STORAGE_KEY = "halo_gh_pat";
 
-  async function triggerGitHubWorkflow(workflowFile) {
-    if (!GITHUB_TOKEN) {
+  function getGitHubToken() {
+    return (localStorage.getItem(GH_TOKEN_STORAGE_KEY) || "").trim();
+  }
+
+  async function triggerGitHubWorkflow(workflowFile, inputs = null) {
+    const token = getGitHubToken();
+    if (!token) {
       return { ok: false, status: "NO_TOKEN" };
     }
     const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${workflowFile}/dispatches`;
+    const body = { ref: GITHUB_BRANCH };
+    if (inputs) body.inputs = inputs;
     return fetch(url, {
       method: "POST",
       headers: {
         "Accept": "application/vnd.github+json",
-        "Authorization": `Bearer ${GITHUB_TOKEN}`,
+        "Authorization": `Bearer ${token}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ ref: GITHUB_BRANCH })
+      body: JSON.stringify(body)
     });
   }
 
   const app = initializeApp(firebaseConfig);
   const db = getFirestore(app);
   const auth = getAuth(app);
+
+  document.getElementById("cfg-gh-token").value = getGitHubToken();
+  document.getElementById("btn-save-token").onclick = () => {
+    const val = document.getElementById("cfg-gh-token").value.trim();
+    if (val) {
+      localStorage.setItem(GH_TOKEN_STORAGE_KEY, val);
+      document.getElementById("mgr-status").textContent = "Token GitHub salvato nel browser.";
+    } else {
+      localStorage.removeItem(GH_TOKEN_STORAGE_KEY);
+      document.getElementById("mgr-status").textContent = "Token GitHub rimosso dal browser.";
+    }
+  };
 
   document.getElementById("txt-train").value = "";
   document.getElementById("txt-vip").value = "";
@@ -397,7 +432,7 @@
   let replayTimer = null;
   let replaySkipped = false;
 
-  // --- ONLINE PRESENCE (Firestore heartbeat every 45s) ---
+  // --- ONLINE PRESENCE ---
   const sessionId = sessionStorage.getItem("halo_sid") || (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
   sessionStorage.setItem("halo_sid", sessionId);
   const presenceRef = doc(db, "presence", sessionId);
@@ -771,6 +806,50 @@
     analyzePools();
   }
 
+  // --- MONITOR DRIVE PRE-FLIGHT CHECK ---
+  onSnapshot(doc(db, "draws", "drive_check"), snap => {
+    const box = document.getElementById("drive-check-box");
+    if (!snap.exists()) { box.innerHTML = ""; return; }
+    const data = snap.data();
+
+    if (data.status === "BLOCKED") {
+      box.innerHTML = `
+        <div class="warn-box">
+          <b>⛔ Elaborazione bloccata:</b> ${escapeHtml(data.message || "Screenshot obbligatori mancanti.")}
+        </div>
+      `;
+    } else if (data.status === "CONFIRM_R2") {
+      box.innerHTML = `
+        <div class="confirm-box">
+          <div class="confirm-title">⚠️ Conferma richiesta — Screenshot R1/R2 mancanti</div>
+          <div style="margin-bottom:10px;">${escapeHtml(data.message || "")}</div>
+          <div style="display:flex; flex-wrap:wrap; gap:8px;">
+            <button class="btn amber sm" id="btn-confirm-no-r2">Procedi senza R1/R2 (mantieni impostazioni)</button>
+            <button class="btn secondary sm" id="btn-dismiss-r2">Annulla</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("btn-confirm-no-r2").onclick = async () => {
+        const btn = document.getElementById("btn-confirm-no-r2");
+        btn.disabled = true;
+        document.getElementById("mgr-status").textContent = "Conferma inviata: generazione liste senza nuovi screen R1/R2 (impostazioni precedenti mantenute)...";
+        const r = await triggerGitHubWorkflow("weekly_draft.yml", { allow_missing_r2: "true" });
+        if (r.status === "NO_TOKEN") {
+          document.getElementById("mgr-status").textContent = "Inserisci il Token GitHub sopra (o avvia 'weekly_draft.yml' su GitHub Actions con allow_missing_r2 = true).";
+          btn.disabled = false;
+        } else if (!r.ok) {
+          document.getElementById("mgr-status").textContent = `Errore avvio conferma (${r.status}).`;
+          btn.disabled = false;
+        }
+      };
+      document.getElementById("btn-dismiss-r2").onclick = async () => {
+        try { await deleteDoc(doc(db, "draws", "drive_check")); } catch (_) {}
+      };
+    } else {
+      box.innerHTML = "";
+    }
+  });
+
   const q = query(collection(db, "draws"), orderBy("createdAt", "desc"), limit(20));
   onSnapshot(q, snap => {
     allDraws = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -836,11 +915,11 @@
   document.getElementById("btn-load-drive").onclick = async () => {
     const btn = document.getElementById("btn-load-drive");
     btn.disabled = true;
-    document.getElementById("mgr-status").textContent = "Avvio lettura screenshot da Drive... attendi ~30-40 secondi, la bozza apparirà in automatico.";
+    document.getElementById("mgr-status").textContent = "Avvio lettura screenshot da Drive... attendi ~30-40 secondi.";
     try {
-      const r = await triggerGitHubWorkflow("weekly_draft.yml");
+      const r = await triggerGitHubWorkflow("weekly_draft.yml", { allow_missing_r2: "false" });
       if (r.status === "NO_TOKEN") {
-        document.getElementById("mgr-status").textContent = "Token GitHub non configurato: avvia 'weekly_draft.yml' dalla scheda Actions di GitHub oppure carica i CSV manualmente.";
+        document.getElementById("mgr-status").textContent = "Token GitHub non configurato: inseriscilo nel campo sopra oppure avvia 'weekly_draft.yml' dalla scheda Actions di GitHub.";
       } else if (!r.ok) {
         document.getElementById("mgr-status").textContent = `Errore avvio lettura Drive (${r.status}).`;
       }
