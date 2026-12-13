@@ -141,6 +141,32 @@
       display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px;
       font-size: 13px;
     }
+    .vs-box {
+      margin-top: 12px; padding: 12px; border-radius: 10px;
+      background: var(--card-2); border: 1px solid rgba(245, 158, 11, 0.45);
+    }
+    .vs-box-head {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 8px; font-size: 12px; font-weight: 800; letter-spacing: 0.8px;
+      text-transform: uppercase; color: #fbbf24;
+    }
+    .vs-pill {
+      padding: 2px 8px; border-radius: 999px; font-size: 11px;
+      background: rgba(245, 158, 11, 0.18); border: 1px solid rgba(245, 158, 11, 0.5);
+      color: #fde68a;
+    }
+    .vs-list {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px;
+    }
+    .vs-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      background: #0b1120; border: 1px solid #1e293b; border-radius: 8px;
+      padding: 6px 10px; font-size: 13px;
+    }
+    .vs-rank { color: var(--amber); font-weight: 800; min-width: 26px; }
+    .vs-name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .vs-pts { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+
     .warn-box {
       margin-top: 10px; padding: 10px 12px; border-radius: 8px;
       background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45);
@@ -281,9 +307,9 @@
         </p>
 
         <div class="reminder-box">
-          <div class="rem-title">📂 Cartella Google Drive: <code>05 Personale &gt; 00. Last War &gt; Donazioni</code></div>
+          <div class="rem-title">📂 Cartella Google Drive: <code>00. Last War &gt; Donazioni</code></div>
           <div>
-            Carica in <b>05 Personale &gt; 00. Last War &gt; Donazioni</b> tutti gli screenshot della settimana (<i>Donazioni settimanali</i> da 50.000+, classifica <i>VS</i> PUSH/ECO ed eventuale lista R2/R1). Verifica che tutti i file siano presenti e sincronizzati su Drive prima di premere <b>Carica da Drive</b>, per evitare di avviare l'elaborazione su un set incompleto.
+            Carica in <b>00. Last War &gt; Donazioni</b> tutti gli screenshot della settimana (<i>Donazioni settimanali</i> da 50.000+, classifica <i>VS</i> PUSH/ECO ed eventuale lista R2/R1). Verifica che tutti i file siano presenti e sincronizzati su Drive prima di premere <b>Carica da Drive</b>, per evitare di avviare l'elaborazione su un set incompleto.
           </div>
         </div>
 
@@ -338,9 +364,12 @@
         <div class="stats-box">
           <div>Train Candidates: <b id="st-train">0</b></div>
           <div>VIP Eligible: <b id="st-vip">0</b></div>
+          <div>VS Candidates: <b id="st-vs">0</b></div>
           <div>Duplicates Removed: <b id="st-dup">0</b></div>
           <div>Train/VIP Overlap: <b id="st-ovl">0</b></div>
         </div>
+
+        <div id="vs-candidates-box" class="vs-box" style="display:none;"></div>
         <div id="validation-warnings"></div>
         <div id="drive-check-box"></div>
 
@@ -420,17 +449,68 @@
     }
   };
 
-  document.getElementById("txt-train").value = "";
-  document.getElementById("txt-vip").value = "";
-  document.getElementById("file-train").value = "";
-  document.getElementById("file-vip").value = "";
-  analyzePools();
-
   let currentUser = null;
   let allDraws = [];
   let activeDraftId = null;
+  let currentVsEntries = [];
+  let currentVsType = "";
   let replayTimer = null;
   let replaySkipped = false;
+
+  function renderVsCandidates(entries, vsType) {
+    const list = Array.isArray(entries) ? entries : [];
+    const sorted = [...list]
+      .filter(e => e && String(e.name || "").trim())
+      .sort((a, b) => (a.rank ?? 999999) - (b.rank ?? 999999));
+
+    document.getElementById("st-vs").textContent = sorted.length;
+    const box = document.getElementById("vs-candidates-box");
+    if (!sorted.length) {
+      box.style.display = "none";
+      box.innerHTML = "";
+      return;
+    }
+
+    const modeBadge = vsType
+      ? `<span class="vs-pill">${escapeHtml(String(vsType).toUpperCase())}</span>`
+      : "";
+
+    box.style.display = "block";
+    box.innerHTML = `
+      <div class="vs-box-head">
+        <span>Candidati VS — Fascia 1 Gio–Dom (${sorted.length})</span>
+        ${modeBadge}
+      </div>
+      <div class="vs-list">
+        ${sorted.map((item, idx) => {
+          const rk = item.rank ?? (idx + 1);
+          const pts = typeof item.points === "number" && item.points > 0
+            ? item.points.toLocaleString("it-IT")
+            : "";
+          return `
+            <div class="vs-row">
+              <span class="vs-rank">#${escapeHtml(rk)}</span>
+              <span class="vs-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+              ${pts ? `<span class="vs-pts">${escapeHtml(pts)}</span>` : ""}
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
+  function clearManagerInputs() {
+    document.getElementById("txt-train").value = "";
+    document.getElementById("txt-vip").value = "";
+    document.getElementById("file-train").value = "";
+    document.getElementById("file-vip").value = "";
+    currentVsEntries = [];
+    currentVsType = "";
+    renderVsCandidates([], "");
+    analyzePools();
+  }
+
+  clearManagerInputs();
 
   // --- ONLINE PRESENCE ---
   const sessionId = sessionStorage.getItem("halo_sid") || (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
@@ -792,7 +872,11 @@
 
   function loadDraftIntoForm() {
     const draft = allDraws.find(d => d.status === "DRAFT");
-    if (!draft) { activeDraftId = null; analyzePools(); return; }
+    if (!draft) {
+      activeDraftId = null;
+      clearManagerInputs();
+      return;
+    }
     activeDraftId = draft.id;
     document.getElementById("cfg-train-n").value = draft.trainCount ?? 7;
     document.getElementById("cfg-train-r").value = draft.trainReserveCount ?? 5;
@@ -802,6 +886,9 @@
     document.getElementById("cfg-step-s").value = draft.stepSeconds ?? 2;
     document.getElementById("txt-train").value = (draft.trainCandidates || []).join("\n");
     document.getElementById("txt-vip").value = (draft.vipCandidates || []).join("\n");
+    currentVsEntries = draft.vsEntries || [];
+    currentVsType = draft.vsType || "";
+    renderVsCandidates(currentVsEntries, currentVsType);
     document.getElementById("mgr-status").textContent = `Loaded draft created on ${fmtDate(draft.createdAt)}`;
     analyzePools();
   }
@@ -893,6 +980,8 @@
       status: "DRAFT",
       trainCandidates: trainUnique,
       vipCandidates: vipEligible,
+      vsEntries: currentVsEntries,
+      vsType: currentVsType,
       trainCount: +document.getElementById("cfg-train-n").value || 7,
       trainReserveCount: +document.getElementById("cfg-train-r").value || 5,
       vipCount: +document.getElementById("cfg-vip-n").value || 7,
@@ -974,9 +1063,12 @@
         await updateDoc(doc(db, "draws", drawId), {
           revealedCount: total,
           status: "COMPLETED",
+          trainCandidates: [],
+          vipCandidates: [],
           completedAt: serverTimestamp()
         });
         activeDraftId = null;
+        clearManagerInputs();
         document.getElementById("mgr-status").textContent = "Draw completed & locked! Avvio sync su Google Sheet...";
         triggerGitHubWorkflow("sync_to_sheet.yml")
           .then((r) => {
