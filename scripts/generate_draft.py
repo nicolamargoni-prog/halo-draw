@@ -210,3 +210,144 @@ def extract_all_from_drive():
 
     vs_list = sorted(vs_entries.values(), key=lambda x: (-x["points"], x["rank"]))
     return list(donations.values()), vs_list, vs_type, r2_names
+
+
+# --- 4. PRE-FLIGHT VALIDATION & FIRESTORE STATUS ---
+def write_drive_check(state: str, message: str, counts: dict):
+    db.collection("draws").document("drive_check").set({
+        "status": state,  # "OK" | "BLOCKED" | "CONFIRM_R2"
+        "message": message,
+        "donationsCount": counts.get("donations", 0),
+        "vsCount": counts.get("vs", 0),
+        "r2Count": counts.get("r2", 0),
+        "updatedAt": firestore.SERVER_TIMESTAMP,
+    })
+
+
+def validate_extracted_data(donations, vs_list, r2_names):
+    allow_missing_r2 = os.environ.get("ALLOW_MISSING_R2", "false").strip().lower() == "true"
+    counts = {
+        "donations": len(donations),
+        "vs": len(vs_list),
+        "r2": len(r2_names),
+    }
+
+    missing_required = []
+    if not donations:
+        missing_required.append("Donazioni (0 rilevati)")
+    if not vs_list:
+        missing_required.append("Classifica VS (0 rilevati)")
+
+    if missing_required:
+        msg = (
+            f"BLOCCATO: mancano schermate obbligatorie — {', '.join(missing_required)}. "
+            "Carica gli screenshot mancanti in 05 Personale > 00. Last War > Donazioni e riprova."
+        )
+        write_drive_check("BLOCKED", msg, counts)
+        raise RuntimeError(msg)
+
+    if not r2_names and not allow_missing_r2:
+        msg = (
+            f"Trovati {len(donations)} giocatori Donazioni e {len(vs_list)} voci VS, "
+            "ma 0 screenshot R1/R2. Vuoi procedere comunque mantenendo le impostazioni precedenti?"
+        )
+        write_drive_check("CONFIRM_R2", msg, counts)
+        print(msg)
+        return False
+
+    write_drive_check(
+        "OK",
+        f"Validazione superata: {len(donations)} Donazioni, {len(vs_list)} VS, {len(r2_names)} R1/R2.",
+        counts,
+    )
+    return True
+
+
+def build_candidate_pools(donations, cols, r2_names):
+    """Costruisce i pool Train (>= 75.000, minimo 14) e VIP (50.000-74.999) escludendo R2/R1."""
+    r2_keys = {norm(n) for n in r2_names}
+    if not r2_keys:
+        r2_keys = {norm(n) for n in cols.get("R2", [])}
+
+    members_map = build_members_map(cols)
+    eligible = []
+
+    for item in donations:
+        name = item["name"].strip()
+        pts = int(item.get("points", 0) or 0)
+        key = norm(name)
+        if not name or pts < VIP_MIN or key in r2_keys:
+            continue
+        official_name = members_map[key]["name"] if key in members_map else name
+        eligible.append({"name": official_name, "points": pts})
+
+    eligible.sort(key=lambda x: -x["points"])
+
+    above_train = [x for x in eligible if x["points"] >= TRAIN_THRESHOLD]
+    if len(above_train) >= MIN_TRAIN_POOL:
+        train_items = above_train
+    else:
+        train_items = eligible[:MIN_TRAIN_POOL]
+
+    train_keys = {norm(x["name"]) for x in train_items}
+    vip_items = [
+        x for x in eligible
+        if norm(x["name"]) not in train_keys and x["points"] >= VIP_MIN
+    ]
+
+    return [x["name"] for x in train_items], [x["name"] for x in vip_items]
+
+
+def upsert_weekly_draft(train_candidates, vip_candidates, vs_list, vs_type):
+    """Aggiorna la bozza DRAFT esistente (mantenendo i parametri configurati) o ne crea una nuova."""
+    existing_drafts = list(
+        db.collection("draws").where("status", "==", "DRAFT").limit(1).stream()
+    )
+
+    if existing_drafts:
+        doc_ref = existing_drafts[0].reference
+        doc_ref.update({
+            "trainCandidates": train_candidates,
+            "vipCandidates": vip_candidates,
+            "vsEntries": vs_list,
+            "vsType": vs_type or "",
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        })
+        print(f"Bozza DRAFT aggiornata ({doc_ref.id}): Train={len(train_candidates)}, VIP={len(vip_candidates)}")
+    else:
+        doc_ref = db.collection("draws").document()
+        doc_ref.set({
+            "status": "DRAFT",
+            "trainCandidates": train_candidates,
+            "vipCandidates": vip_candidates,
+            "vsEntries": vs_list,
+            "vsType": vs_type or "",
+            "trainCount": 7,
+            "trainReserveCount": 5,
+            "vipCount": 7,
+            "vipReserveCount": 5,
+            "replayHours": 6,
+            "stepSeconds": 2,
+            "createdAt": firestore.SERVER_TIMESTAMP,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        })
+        print(f"Nuova bozza DRAFT creata ({doc_ref.id}): Train={len(train_candidates)}, VIP={len(vip_candidates)}")
+
+
+def main():
+    donations, vs_list, vs_type, r2_names = extract_all_from_drive()
+
+    if not validate_extracted_data(donations, vs_list, r2_names):
+        return
+
+    sh = gc.open_by_key(SHEET_ID)
+    ws_alleati, cols = load_alleati(sh)
+    if r2_names:
+        cols = update_alleati_with_r2(ws_alleati, cols, r2_names)
+
+    train_candidates, vip_candidates = build_candidate_pools(donations, cols, r2_names)
+    upsert_weekly_draft(train_candidates, vip_candidates, vs_list, vs_type)
+
+
+if __name__ == "__main__":
+    main()
