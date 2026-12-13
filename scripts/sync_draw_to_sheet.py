@@ -269,7 +269,7 @@ def generate_calendar_image(week_rows, league_label, mode_label, out_path):
         draw.text((285, y + 159), t2 or "—", fill="#BAE6FD", font=f_name, anchor="lm")
         draw.text((685, y + 159), v2 or "—", fill="#FCD34D", font=f_name, anchor="lm")
 
-y_foot = y_start + 7 * (card_h + gap) + 4
+    y_foot = y_start + 7 * (card_h + gap) + 4
     draw.rounded_rectangle([32, y_foot, W - 32, H - 24], radius=14, fill="#10182B", outline="#24324D", width=2)
     cy = (y_foot + H - 24) // 2
     draw.text((W // 2, cy - 18), "Deadlines: 15:00 CET (Slot 1)  •  20:00 CET (Slot 2)", fill="#FBBF24", font=f_foot_b, anchor="mm")
