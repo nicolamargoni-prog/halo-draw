@@ -62,7 +62,7 @@ def get_latest_completed_draw():
         .stream()
     )
     for d in docs:
-        return d.id, d.data()
+        return d.id, d.to_dict()
     return None, None
 
 
