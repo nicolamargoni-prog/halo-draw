@@ -400,24 +400,29 @@ def main():
         7,
     )
 
+    # Determina PUSH / ECO (rispetta eventuale valore già impostato in col G, altrimenti usa vsType rilevato)
+    existing_mode = next((week_rows[d][6].strip().upper() for d in range(7) if week_rows[d][6].strip()), "")
+    detected_mode = str(draw.get("vsType") or "").strip().upper()
+    mode_label = existing_mode if existing_mode in ("PUSH", "ECO") else (detected_mode if detected_mode in ("PUSH", "ECO") else "PUSH")
+
     for d in range(7):
         week_rows[d][4] = t_final[d]
         week_rows[d][5] = v_final[d]
+        week_rows[d][6] = mode_label
 
     # Scrivi sul foglio:
     # - C{r+3}:D{r+6} (solo i 4 giorni VS Gio-Dom, senza toccare i 3 giorni R4 Lun-Mer)
-    # - E{r}:F{r+6} (tutti i 7 giorni della Fascia 2)
+    # - E{r}:G{r+6} (tutti i 7 giorni della Fascia 2 + colonna G PUSH/ECO)
     target_row_1based = target_idx + 1
     vs_row_start = target_row_1based + 3
     batch_vs = [[week_rows[d][2], week_rows[d][3]] for d in vs_days]
-    batch_slot2 = [[week_rows[d][4], week_rows[d][5]] for d in range(7)]
+    batch_slot2_and_mode = [[week_rows[d][4], week_rows[d][5], week_rows[d][6]] for d in range(7)]
 
     ws.update(range_name=f"C{vs_row_start}:D{target_row_1based + 6}", values=batch_vs)
-    ws.update(range_name=f"E{target_row_1based}:F{target_row_1based + 6}", values=batch_slot2)
-    print(f"Updated CALENDARIO: VS in C{vs_row_start}:D{target_row_1based + 6}, Draw in E{target_row_1based}:F{target_row_1based + 6}.")
+    ws.update(range_name=f"E{target_row_1based}:G{target_row_1based + 6}", values=batch_slot2_and_mode)
+    print(f"Updated CALENDARIO: VS in C{vs_row_start}:D{target_row_1based + 6}, Draw+Mode ({mode_label}) in E{target_row_1based}:G{target_row_1based + 6}.")
 
     league_label = week_rows[0][0].strip()
-    mode_label = week_rows[0][6].strip() or draw.get("vsType") or "PUSH"
 
     res_path = "HALO_Draw_Results.png"
     cal_path = "HALO_Weekly_Schedule.png"
