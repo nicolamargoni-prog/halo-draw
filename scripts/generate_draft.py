@@ -2,8 +2,10 @@ import io
 import json
 import os
 import re
+import time
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
@@ -16,6 +18,9 @@ SA_INFO = json.loads(os.environ["GCP_SA_KEY"])
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"].strip()
 SHEET_ID = os.environ["SHEET_ID"].strip()
+
+PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip()
 
 MIN_TRAIN_POOL = 14
 TRAIN_THRESHOLD = 75000
@@ -46,6 +51,46 @@ def norm(name: str) -> str:
 def extract_league_prefix(col_a_value: str) -> str:
     m = re.match(r"^(Lega\s+\d+)", col_a_value.strip(), re.IGNORECASE)
     return m.group(1).lower() if m else ""
+
+
+def generate_content_with_retry(
+    client,
+    *,
+    model: str,
+    contents,
+    config=None,
+    fallback_model: str = "",
+    max_retries: int = 5,
+):
+    """Esegue generate_content con retry su 503 UNAVAILABLE ed eventuale fallback."""
+    delay = 2
+    for attempt in range(1, max_retries + 1):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except ServerError as e:
+            if e.code == 503 and attempt < max_retries:
+                print(
+                    f"  [Gemini 503] Tentativo {attempt}/{max_retries} su '{model}', "
+                    f"nuovo tentativo tra {delay}s..."
+                )
+                time.sleep(delay)
+                delay *= 2
+                continue
+            if e.code == 503 and fallback_model and fallback_model != model:
+                print(
+                    f"  [Gemini 503] '{model}' ancora non disponibile, "
+                    f"provo fallback '{fallback_model}'..."
+                )
+                return client.models.generate_content(
+                    model=fallback_model,
+                    contents=contents,
+                    config=config,
+                )
+            raise
 
 
 # --- 2. READ & UPDATE ALLEATI (3 COLONNE: R4 | R3 | R2) ---
@@ -127,9 +172,9 @@ def extract_all_from_drive():
     q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
     files = drive_service.files().list(q=q, fields="files(id, name, mimeType)").execute().get("files", [])
     if not files:
-         msg = "BLOCCATO: nessun file trovato in 05 Personale > 00. Last War > Donazioni. Carica gli screenshot e riprova."
-         write_drive_check("BLOCKED", msg, {"donations": 0, "vs": 0, "r2": 0})
-         raise RuntimeError(msg)
+        msg = "BLOCCATO: nessun file trovato in 05 Personale > 00. Last War > Donazioni. Carica gli screenshot e riprova."
+        write_drive_check("BLOCKED", msg, {"donations": 0, "vs": 0, "r2": 0})
+        raise RuntimeError(msg)
 
     print(f"Trovati {len(files)} screenshot su Drive.")
     donations = {}
@@ -168,13 +213,16 @@ def extract_all_from_drive():
             _, done = downloader.next_chunk()
         img_bytes = buf.getvalue()
 
-        resp = genai_client.models.generate_content(
-            model="gemini-3.5-flash-lite",
+        resp = generate_content_with_retry(
+            genai_client,
+            model=PRIMARY_MODEL,
             contents=[
                 types.Part.from_bytes(data=img_bytes, mime_type=f["mimeType"]),
                 prompt,
             ],
             config=types.GenerateContentConfig(response_mime_type="application/json"),
+            fallback_model=FALLBACK_MODEL,
+            max_retries=5,
         )
         parsed = json.loads(resp.text)
         kind = str(parsed.get("type", "OTHER")).upper()
