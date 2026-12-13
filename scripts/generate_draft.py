@@ -5,7 +5,7 @@ import re
 import time
 from google import genai
 from google.genai import types
-from google.genai.errors import ServerError
+from google.genai.errors import ClientError, ServerError
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
@@ -21,6 +21,7 @@ SHEET_ID = os.environ["SHEET_ID"].strip()
 
 PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip()
+REQUEST_INTERVAL_SECONDS = float(os.environ.get("GEMINI_MIN_INTERVAL", "4.5"))
 
 MIN_TRAIN_POOL = 14
 TRAIN_THRESHOLD = 75000
@@ -53,6 +54,21 @@ def extract_league_prefix(col_a_value: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+def _parse_retry_delay_seconds(exc: ClientError, default_wait: float) -> float:
+    msg = str(exc)
+    m = re.search(r"retry in\s+([0-9]+(?:\.[0-9]+)?)s", msg, re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        if val > 1.0:
+            return min(val + 2.0, 90.0)
+    m2 = re.search(r"'retryDelay':\s*'([0-9]+(?:\.[0-9]+)?)s'", msg)
+    if m2:
+        val = float(m2.group(1))
+        if val > 1.0:
+            return min(val + 2.0, 90.0)
+    return default_wait
+
+
 def generate_content_with_retry(
     client,
     *,
@@ -60,10 +76,11 @@ def generate_content_with_retry(
     contents,
     config=None,
     fallback_model: str = "",
-    max_retries: int = 5,
+    max_retries: int = 6,
 ):
-    """Esegue generate_content con retry su 503 UNAVAILABLE ed eventuale fallback."""
-    delay = 2
+    """Esegue generate_content con retry su 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE ed eventuale fallback."""
+    delay_503 = 2
+    delay_429 = 15.0
     for attempt in range(1, max_retries + 1):
         try:
             return client.models.generate_content(
@@ -71,14 +88,25 @@ def generate_content_with_retry(
                 contents=contents,
                 config=config,
             )
+        except ClientError as e:
+            if e.code == 429 and attempt < max_retries:
+                wait_s = _parse_retry_delay_seconds(e, delay_429)
+                print(
+                    f"  [Gemini 429] Quota/RPM temporanea su '{model}' "
+                    f"(tentativo {attempt}/{max_retries}), attendo {wait_s:.1f}s..."
+                )
+                time.sleep(wait_s)
+                delay_429 = min(delay_429 * 1.5, 75.0)
+                continue
+            raise
         except ServerError as e:
             if e.code == 503 and attempt < max_retries:
                 print(
                     f"  [Gemini 503] Tentativo {attempt}/{max_retries} su '{model}', "
-                    f"nuovo tentativo tra {delay}s..."
+                    f"nuovo tentativo tra {delay_503}s..."
                 )
-                time.sleep(delay)
-                delay *= 2
+                time.sleep(delay_503)
+                delay_503 *= 2
                 continue
             if e.code == 503 and fallback_model and fallback_model != model:
                 print(
@@ -176,7 +204,7 @@ def extract_all_from_drive():
         write_drive_check("BLOCKED", msg, {"donations": 0, "vs": 0, "r2": 0})
         raise RuntimeError(msg)
 
-    print(f"Trovati {len(files)} screenshot su Drive.")
+    print(f"Trovati {len(files)} screenshot su Drive (intervallo tra chiamate: {REQUEST_INTERVAL_SECONDS}s).")
     donations = {}
     vs_entries = {}
     vs_type = ""
@@ -205,7 +233,7 @@ def extract_all_from_drive():
         "- Per RANK_R2 inserisci solo i giocatori di grado R2 o R1 (points=0)."
     )
 
-    for f in files:
+    for idx, f in enumerate(files):
         buf = io.BytesIO()
         downloader = MediaIoBaseDownload(buf, drive_service.files().get_media(fileId=f["id"]))
         done = False
@@ -222,7 +250,7 @@ def extract_all_from_drive():
             ],
             config=types.GenerateContentConfig(response_mime_type="application/json"),
             fallback_model=FALLBACK_MODEL,
-            max_retries=5,
+            max_retries=6,
         )
         parsed = json.loads(resp.text)
         kind = str(parsed.get("type", "OTHER")).upper()
@@ -257,6 +285,9 @@ def extract_all_from_drive():
                 n = str(item.get("name", "")).strip()
                 if n:
                     r2_names.append(n)
+
+        if idx < len(files) - 1 and REQUEST_INTERVAL_SECONDS > 0:
+            time.sleep(REQUEST_INTERVAL_SECONDS)
 
     vs_list = sorted(vs_entries.values(), key=lambda x: (-x["points"], x["rank"]))
     return list(donations.values()), vs_list, vs_type, r2_names
