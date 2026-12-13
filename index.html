@@ -144,6 +144,18 @@
       background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45);
       color: #fecaca; font-size: 13px;
     }
+    .reminder-box {
+      margin: 12px 0 14px; padding: 12px 14px; border-radius: 10px;
+      background: rgba(245, 158, 11, 0.10); border: 1px solid rgba(245, 158, 11, 0.45);
+      color: var(--text); font-size: 13px; line-height: 1.5;
+    }
+    .reminder-box .rem-title {
+      font-weight: 800; color: var(--amber); margin-bottom: 4px; letter-spacing: 0.4px;
+    }
+    .reminder-box code {
+      background: var(--card-2); border: 1px solid var(--border);
+      padding: 2px 6px; border-radius: 5px; font-size: 12px; color: #fde68a;
+    }
     .hist-item {
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 14px; margin-bottom: 12px;
@@ -258,6 +270,13 @@
           Creating or editing a draft does NOT affect the public Home page until you click <b>Start Live Draw</b>.
         </p>
 
+        <div class="reminder-box">
+          <div class="rem-title">📂 Cartella Google Drive: <code>00. Last War &gt; Donazioni</code></div>
+          <div>
+            Carica in <b>00. Last War &gt; Donazioni</b> tutti gli screenshot della settimana (<i>Donazioni settimanali</i> da 50.000+, classifica <i>VS</i> PUSH/ECO ed eventuale lista R2/R1). Verifica che tutti i file siano presenti e sincronizzati su Drive prima di premere <b>Carica da Drive</b>, per evitare di avviare l'elaborazione su un set incompleto.
+          </div>
+        </div>
+
         <div class="grid-2">
           <div>
             <label>Train Drivers</label>
@@ -306,7 +325,7 @@
         </div>
         <div id="validation-warnings"></div>
 
-        <<div class="action-bar" style="justify-content:flex-start;">
+        <div class="action-bar" style="justify-content:flex-start;">
           <button id="btn-load-drive" class="btn">Carica da Drive</button>
           <button id="btn-save-draft" class="btn secondary">Save Draft</button>
           <button id="btn-start-draw" class="btn green">Start Live Draw</button>
@@ -788,7 +807,8 @@
       return ref.id;
     }
   }
-document.getElementById("btn-load-drive").onclick = async () => {
+
+  document.getElementById("btn-load-drive").onclick = async () => {
     const btn = document.getElementById("btn-load-drive");
     btn.disabled = true;
     document.getElementById("mgr-status").textContent = "Avvio lettura screenshot da Drive... attendi ~30-40 secondi, la bozza apparirà in automatico.";
@@ -804,6 +824,7 @@ document.getElementById("btn-load-drive").onclick = async () => {
       setTimeout(() => { btn.disabled = false; }, 15000);
     }
   };
+
   document.getElementById("btn-save-draft").onclick = async () => {
     await saveDraft();
     document.getElementById("mgr-status").textContent = "Draft saved successfully (duplicates & overlaps cleaned).";
