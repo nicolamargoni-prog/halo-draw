@@ -349,26 +349,51 @@
   } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 
   const firebaseConfig = {
-    apiKey: "AIzaSyCcAr6KeEz1xvuyIMmQwTB3F6jP2MxWtgY",
-    authDomain: "lastwar-treni.firebaseapp.com",
-    projectId: "lastwar-treni",
-    storageBucket: "lastwar-treni.firebasestorage.app",
-    messagingSenderId: "590951049290",
-    appId: "1:590951049290:web:4560be7707fef675cd9eb3"
+    apiKey: "AIzaSyAC3vj3_JqNWEOMCmMouyp6nU9FXP3mHbc",
+    authDomain: "halolastwartrain.firebaseapp.com",
+    projectId: "halolastwartrain",
+    storageBucket: "halolastwartrain.firebasestorage.app",
+    messagingSenderId: "953629815145",
+    appId: "1:953629815145:web:15d6ab78bde9569fcc0df8"
   };
+
+  // Configurazione GitHub Actions diretta (sostituisce le Netlify Functions)
+  const GITHUB_OWNER = "nicolamargoni-prog";
+  const GITHUB_REPO = "halo-draw";
+  const GITHUB_BRANCH = "main";
+  // Opzionale: inserisci qui un Fine-Grained Token (permesso Actions: Read & Write sul repo halo-draw)
+  // Oppure lascia vuoto "" per avviare i workflow manualmente da GitHub -> Actions
+  const GITHUB_TOKEN = "";
+
+  async function triggerGitHubWorkflow(workflowFile) {
+    if (!GITHUB_TOKEN) {
+      return { ok: false, status: "NO_TOKEN" };
+    }
+    const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${workflowFile}/dispatches`;
+    return fetch(url, {
+      method: "POST",
+      headers: {
+        "Accept": "application/vnd.github+json",
+        "Authorization": `Bearer ${GITHUB_TOKEN}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ ref: GITHUB_BRANCH })
+    });
+  }
 
   const app = initializeApp(firebaseConfig);
   const db = getFirestore(app);
   const auth = getAuth(app);
-     document.getElementById("txt-train").value = "";
-     document.getElementById("txt-vip").value = "";
-     document.getElementById("file-train").value = "";
-     document.getElementById("file-vip").value = "";
-     analyzePools();
+
+  document.getElementById("txt-train").value = "";
+  document.getElementById("txt-vip").value = "";
+  document.getElementById("file-train").value = "";
+  document.getElementById("file-vip").value = "";
+  analyzePools();
+
   let currentUser = null;
   let allDraws = [];
   let activeDraftId = null;
-  
   let replayTimer = null;
   let replaySkipped = false;
 
@@ -813,8 +838,10 @@
     btn.disabled = true;
     document.getElementById("mgr-status").textContent = "Avvio lettura screenshot da Drive... attendi ~30-40 secondi, la bozza apparirà in automatico.";
     try {
-      const r = await fetch("/.netlify/functions/trigger-draft", { method: "POST" });
-      if (!r.ok) {
+      const r = await triggerGitHubWorkflow("weekly_draft.yml");
+      if (r.status === "NO_TOKEN") {
+        document.getElementById("mgr-status").textContent = "Token GitHub non configurato: avvia 'weekly_draft.yml' dalla scheda Actions di GitHub oppure carica i CSV manualmente.";
+      } else if (!r.ok) {
         document.getElementById("mgr-status").textContent = `Errore avvio lettura Drive (${r.status}).`;
       }
     } catch (err) {
@@ -872,11 +899,15 @@
         });
         activeDraftId = null;
         document.getElementById("mgr-status").textContent = "Draw completed & locked! Avvio sync su Google Sheet...";
-        fetch("/.netlify/functions/trigger-sync", { method: "POST" })
+        triggerGitHubWorkflow("sync_to_sheet.yml")
           .then((r) => {
-            document.getElementById("mgr-status").textContent = r.ok
-              ? "Draw completed & Google Sheet sync avviato!"
-              : `Draw completed, ma errore sync (${r.status}).`;
+            if (r.status === "NO_TOKEN") {
+              document.getElementById("mgr-status").textContent = "Draw completed! Avvia 'sync_to_sheet.yml' su GitHub Actions per sincronizzare il Foglio Google.";
+            } else {
+              document.getElementById("mgr-status").textContent = r.ok
+                ? "Draw completed & Google Sheet sync avviato!"
+                : `Draw completed, ma errore sync (${r.status}).`;
+            }
           })
           .catch((err) => {
             console.error("Errore avvio sync:", err);
