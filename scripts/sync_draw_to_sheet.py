@@ -261,4 +261,108 @@ def generate_calendar_image(week_rows, league_label, mode_label, out_path):
 
         draw.text((60, y + 92), "14:00-15:00", fill="#94A3B8", font=f_time, anchor="lm")
         draw.text((285, y + 92), t1 or "—", fill="#FFFFFF", font=f_name, anchor="lm")
-        draw.text((685, y + 92), v1 or "—", fill="#FDE68A",
+        draw.text((685, y + 92), v1 or "—", fill="#FDE68A", font=f_name, anchor="lm")
+
+        draw.line([(48, y + 125), (W - 48, y + 125)], fill="#172033", width=1)
+
+        draw.text((60, y + 159), "19:00-20:00", fill="#94A3B8", font=f_time, anchor="lm")
+        draw.text((285, y + 159), t2 or "—", fill="#BAE6FD", font=f_name, anchor="lm")
+        draw.text((685, y + 159), v2 or "—", fill="#FCD34D", font=f_name, anchor="lm")
+
+y_foot = y_start + 7 * (card_h + gap) + 4
+    draw.rounded_rectangle([32, y_foot, W - 32, H - 24], radius=14, fill="#10182B", outline="#24324D", width=2)
+    cy = (y_foot + H - 24) // 2
+    draw.text((W // 2, cy - 18), "Deadlines: 15:00 CET (Slot 1)  •  20:00 CET (Slot 2)", fill="#FBBF24", font=f_foot_b, anchor="mm")
+    draw.text((W // 2, cy + 18), "No-show = Slot forfeited to R4  |  All 19:00-20:00 = Donation Draw", fill="#94A3B8", font=f_foot, anchor="mm")
+
+    img.save(out_path, "PNG")
+    print(f"Weekly Schedule image generated: {out_path}")
+
+
+# --- MAIN PIPELINE ---
+def main():
+    doc_id, draw = get_latest_completed_draw()
+    if not draw:
+        print("No completed draw found in Firestore. Exiting cleanly.")
+        return
+
+    print(f"Loaded draw {doc_id} keys: {list(draw.keys())}")
+    for k, v in draw.items():
+        if any(tag in k.lower() for tag in ("vs", "winner", "vip", "train")):
+            print(f"  {k}: {v}")
+
+    sh = gc.open_by_key(SHEET_ID)
+    ws = sh.worksheet("CALENDARIO")
+    rows = ws.get_all_values()
+
+    # 1. Trova la prima settimana con Fascia 2 (col E/F) vuota
+    target_idx = None
+    for i, r in enumerate(rows):
+        val = r[0].strip() if r else ""
+        if val.startswith("Lega ") and i + 6 < len(rows):
+            e_empty = all(not (rows[i + d][4].strip() if len(rows[i + d]) > 4 else "") for d in range(7))
+            if e_empty:
+                target_idx = i
+                break
+
+    if target_idx is None:
+        print("No empty week found in CALENDARIO for Slot 2.")
+        return
+
+    # 2. Raccogli chi è già in Fascia 1 (col C e D) questa settimana per evitare doppioni
+    week_rows = [list(rows[target_idx + d]) for d in range(7)]
+    slot1_used = set()
+    for wr in week_rows:
+        for col_i in (2, 3):
+            if len(wr) > col_i and wr[col_i].strip():
+                slot1_used.add(norm(wr[col_i]))
+
+    t_final = pick_with_reserves(draw.get("trainDrivers", []), draw.get("trainReserves", []), slot1_used, 7)
+    v_final = pick_with_reserves(
+        draw.get("vipWinners", []),
+        draw.get("vipReserves", []),
+        slot1_used | {norm(x) for x in t_final if x},
+        7,
+    )
+
+    # 3. Aggiorna CALENDARIO (Col E e F)
+    target_row_1based = target_idx + 1
+    batch_vals = [[t_final[d], v_final[d]] for d in range(7)]
+    ws.update(range_name=f"E{target_row_1based}:F{target_row_1based + 6}", values=batch_vals)
+    print(f"Updated CALENDARIO rows E{target_row_1based}:F{target_row_1based + 6}.")
+
+    # Aggiorna week_rows in memoria per disegnare l'immagine con i dati completi
+    for d in range(7):
+        while len(week_rows[d]) < 7:
+            week_rows[d].append("")
+        week_rows[d][4] = t_final[d]
+        week_rows[d][5] = v_final[d]
+
+    league_label = week_rows[0][0].strip()
+    mode_label = week_rows[0][6].strip() or "PUSH"
+
+    # 4. Genera le 2 immagini in inglese
+    res_path = "HALO_Draw_Results.png"
+    cal_path = "HALO_Weekly_Schedule.png"
+    generate_results_image(draw, res_path)
+    generate_calendar_image(week_rows, league_label, mode_label, cal_path)
+
+    # 5. Upload su Google Drive tramite OAuth
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    upload_to_drive(res_path, f"HALO_Draw_Results_{date_str}.png")
+    upload_to_drive(cal_path, f"HALO_Weekly_Schedule_{date_str}.png")
+
+    # 6. Pulizia screenshot temporanei (senza toccare le grafiche HALO_)
+    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
+    files = drive_service.files().list(q=q, fields="files(id, name)").execute().get("files", [])
+    for f in files:
+        if not f["name"].startswith("HALO_"):
+            try:
+                drive_service.files().update(fileId=f["id"], body={"trashed": True}).execute()
+                print(f"Moved temporary screenshot to trash: {f['name']}")
+            except Exception as e:
+                print(f"Skipped trashing {f['name']}: {e}")
+
+
+if __name__ == "__main__":
+    main()
