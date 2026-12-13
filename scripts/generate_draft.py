@@ -127,7 +127,9 @@ def extract_all_from_drive():
     q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
     files = drive_service.files().list(q=q, fields="files(id, name, mimeType)").execute().get("files", [])
     if not files:
-        raise RuntimeError("Nessuno screenshot trovato nella cartella Drive.")
+    msg = "BLOCCATO: nessun file trovato in 05 Personale > 00. Last War > Donazioni. Carica gli screenshot e riprova."
+    write_drive_check("BLOCKED", msg, {"donations": 0, "vs": 0, "r2": 0})
+    raise RuntimeError(msg)
 
     print(f"Trovati {len(files)} screenshot su Drive.")
     donations = {}
