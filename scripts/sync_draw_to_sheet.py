@@ -40,15 +40,19 @@ def get_oauth_drive_service():
         token_uri="https://oauth2.googleapis.com/token",
         client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
         client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
-        scopes=["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive"],
+        scopes=["https://www.googleapis.com/auth/drive.file"],
     )
     return build("drive", "v3", credentials=oauth_creds)
 
 
-def get_parent_folder_id(oauth_drive, folder_id: str) -> str:
-    meta = oauth_drive.files().get(fileId=folder_id, fields="id, parents").execute()
-    parents = meta.get("parents") or []
-    return parents[0] if parents else folder_id
+def get_parent_folder_id(folder_id: str) -> str:
+    try:
+        meta = drive_service.files().get(fileId=folder_id, fields="id, parents").execute()
+        parents = meta.get("parents") or []
+        return parents[0] if parents else folder_id
+    except Exception as e:
+        print(f"Could not read parent of {folder_id}, falling back to same folder: {e}")
+        return folder_id
 
 
 def get_or_create_subfolder(oauth_drive, parent_folder_id: str, subfolder_name: str = "Old") -> str:
@@ -423,22 +427,25 @@ def main():
 
     # 6. Upload su Google Drive nella cartella padre di Donazioni
     oauth_drive = get_oauth_drive_service()
-    parent_folder_id = get_parent_folder_id(oauth_drive, DRIVE_FOLDER_ID)
+    parent_folder_id = get_parent_folder_id(DRIVE_FOLDER_ID)
     date_str = datetime.now().strftime("%Y-%m-%d")
     upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", parent_folder_id)
     upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", parent_folder_id)
 
     # 7. Sposta gli screenshot in 'Old' (creandola sotto DRIVE_FOLDER_ID se manca)
-    old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
-    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
-    files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
-    for f in files:
-        if not f["name"].startswith("HALO_"):
-            try:
-                move_file_to_folder(oauth_drive, f["id"], old_folder_id)
-                print(f"Moved screenshot '{f['name']}' to Old.")
-            except Exception as e:
-                print(f"Could not move {f['name']} to Old: {e}")
+    try:
+        old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
+        q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
+        files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
+        for f in files:
+            if not f["name"].startswith("HALO_"):
+                try:
+                    move_file_to_folder(oauth_drive, f["id"], old_folder_id)
+                    print(f"Moved screenshot '{f['name']}' to Old.")
+                except Exception as e:
+                    print(f"Could not move {f['name']} to Old: {e}")
+    except Exception as e:
+        print(f"Could not access or create 'Old' folder under Donazioni: {e}")
 
 
 if __name__ == "__main__":
