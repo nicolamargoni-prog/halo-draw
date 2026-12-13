@@ -3,8 +3,10 @@ import os
 import re
 from datetime import datetime
 from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from google.cloud.firestore_v1.base_query import FieldFilter
 import gspread
 import firebase_admin
 from firebase_admin import credentials, firestore
@@ -29,6 +31,18 @@ gc = gspread.authorize(google_creds)
 if not firebase_admin._apps:
     firebase_admin.initialize_app(credentials.Certificate(SA_INFO))
 db = firestore.client()
+
+
+def get_oauth_drive_service():
+    oauth_creds = Credentials(
+        token=None,
+        refresh_token=os.environ["GDRIVE_REFRESH_TOKEN"].strip(),
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
+        client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
+        scopes=["https://www.googleapis.com/auth/drive.file"],
+    )
+    return build("drive", "v3", credentials=oauth_creds)
 
 
 def norm(name: str) -> str:
@@ -56,7 +70,7 @@ def load_font(size: int, bold: bool = False):
 def get_latest_completed_draw():
     draws_ref = db.collection("draws")
     docs = (
-        draws_ref.where("status", "==", "COMPLETED")
+        draws_ref.where(filter=FieldFilter("status", "==", "COMPLETED"))
         .order_by("completedAt", direction=firestore.Query.DESCENDING)
         .limit(1)
         .stream()
@@ -67,14 +81,15 @@ def get_latest_completed_draw():
 
 
 def upload_to_drive(file_path, file_name):
-    media = MediaFileUpload(file_path, mimetype="image/png")
+    oauth_drive = get_oauth_drive_service()
+    media = MediaFileUpload(file_path, mimetype="image/png", resumable=True)
     file_metadata = {"name": file_name, "parents": [DRIVE_FOLDER_ID]}
     f = (
-        drive_service.files()
+        oauth_drive.files()
         .create(body=file_metadata, media_body=media, fields="id, webViewLink")
         .execute()
     )
-    print(f"Uploaded '{file_name}' to Drive (ID: {f['id']})")
+    print(f"Uploaded '{file_name}' to Drive via OAuth (ID: {f['id']})")
     return f.get("webViewLink", "")
 
 
@@ -96,7 +111,6 @@ def pick_with_reserves(primary, reserves, blocked_set, count=7):
 
 
 def parse_league_header(col_a_text: str) -> str:
-    # Es. "Lega 39 - Sett. 3/4" -> "LEAGUE 39 (W3/4)"
     m = re.search(r"Lega\s*(\d+).*?(\d+/\d+)", col_a_text, re.IGNORECASE)
     if m:
         return f"LEAGUE {m.group(1)} (W{m.group(2)})"
@@ -129,14 +143,12 @@ def generate_results_image(draw_data, out_path):
 
     date_str = datetime.now().strftime("%d/%m/%Y")
 
-    # Header card with top blue accent bar
     draw.rounded_rectangle([32, 24, W - 32, 200], radius=18, fill="#10182B", outline="#24324D", width=2)
     draw.rectangle([32, 24, W - 32, 34], fill="#38BDF8")
 
     draw.text((64, 66), "OFFICIAL DRAW RESULTS", fill="#FFFFFF", font=f_title, anchor="lm")
     draw.text((64, 134), f"HALO ALLIANCE  •  {date_str}", fill="#94A3B8", font=f_sub, anchor="lm")
 
-    # Status pill
     draw.rounded_rectangle([W - 280, 56, W - 64, 108], radius=12, fill="#059669", outline="#10B981", width=2)
     draw.text((W - 172, 82), "COMPLETED", fill="#FFFFFF", font=f_badge, anchor="mm")
 
@@ -152,7 +164,6 @@ def generate_results_image(draw_data, out_path):
         box_h = 68 + max(len(items), 1) * row_h + 14
         draw.rounded_rectangle([32, y_top, W - 32, y_top + box_h], radius=16, fill="#10182B", outline="#24324D", width=2)
 
-        # Left vertical indicator
         draw.rounded_rectangle([52, y_top + 18, 60, y_top + 46], radius=4, fill=accent)
         draw.text((76, y_top + 32), title, fill="#FFFFFF", font=f_sec, anchor="lm")
         draw.text((W - 56, y_top + 32), f"{len(items)} PLAYERS", fill="#94A3B8", font=f_foot, anchor="rm")
@@ -166,7 +177,6 @@ def generate_results_image(draw_data, out_path):
                 draw.line([(52, y_curr + 23), (W - 52, y_curr + 23)], fill="#172033", width=1)
             y_curr += row_h
 
-    # Footer card
     draw.rounded_rectangle([32, H - 115, W - 32, H - 28], radius=14, fill="#10182B", outline="#24324D", width=2)
     draw.text((W // 2, H - 84), "All 19:00-20:00 CET Slots  •  Donation Draw", fill="#FBBF24", font=f_badge, anchor="mm")
     draw.text((W // 2, H - 50), "Generated automatically  |  Synced to Google Sheets", fill="#94A3B8", font=f_foot, anchor="mm")
@@ -193,7 +203,6 @@ def generate_calendar_image(week_rows, league_label, mode_label, out_path):
     f_foot_b = load_font(23, bold=True)
     f_foot = load_font(20, bold=False)
 
-    # Date range from first and last day of week
     d_start = short_dd_mm(week_rows[0][1]) if len(week_rows[0]) > 1 else ""
     d_end = short_dd_mm(week_rows[-1][1]) if len(week_rows[-1]) > 1 else ""
     year_str = datetime.now().strftime("%Y")
@@ -201,27 +210,23 @@ def generate_calendar_image(week_rows, league_label, mode_label, out_path):
     league_en = parse_league_header(league_label)
     mode_up = (mode_label or "PUSH").upper()
 
-    # 1. HEADER CARD (with top orange accent line)
     draw.rounded_rectangle([32, 24, W - 32, 206], radius=18, fill="#10182B", outline="#24324D", width=2)
     draw.rectangle([32, 24, W - 32, 34], fill="#F59E0B")
 
     draw.text((64, 88), "WEEKLY TRAIN & VIP", fill="#FFFFFF", font=f_title, anchor="lm")
     draw.text((64, 144), f"{date_range}  •  {league_en}", fill="#94A3B8", font=f_sub, anchor="lm")
 
-    # Mode badge (PUSH = amber, ECO = green)
     mode_fill = "#D97706" if mode_up == "PUSH" else "#059669"
     mode_out = "#FBBF24" if mode_up == "PUSH" else "#34D399"
     draw.rounded_rectangle([W - 275, 58, W - 62, 114], radius=12, fill=mode_fill, outline=mode_out, width=2)
     draw.text((W - 168, 86), f"MODE: {mode_up}", fill="#FFFFFF", font=f_mode, anchor="mm")
     draw.text((W - 168, 144), "Slot 1: 14-15 CET", fill="#FBBF24", font=f_slot_note, anchor="mm")
 
-    # 2. COLUMN HEADER BAR
     draw.rounded_rectangle([32, 228, W - 32, 282], radius=12, fill="#131C31", outline="#24324D", width=2)
     draw.text((60, 255), "TIME (CET)", fill="#CBD5E1", font=f_col_hdr, anchor="lm")
     draw.text((285, 255), "TRAIN", fill="#38BDF8", font=f_col_hdr, anchor="lm")
     draw.text((685, 255), "VIP", fill="#FBBF24", font=f_col_hdr, anchor="lm")
 
-    # 3. 7 DAY CARDS
     day_names = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
     y_start = 300
     card_h = 196
@@ -245,118 +250,15 @@ def generate_calendar_image(week_rows, league_label, mode_label, out_path):
         y = y_start + idx * (card_h + gap)
         draw.rounded_rectangle([32, y, W - 32, y + card_h], radius=16, fill="#10182B", outline="#24324D", width=2)
 
-        # Day header row
         draw.rounded_rectangle([50, y + 16, 58, y + 44], radius=4, fill=bar_col)
         draw.text((74, y + 30), f"{day_names[idx]} {d_short}", fill="#FFFFFF", font=f_day, anchor="lm")
 
-        # Right pill
         pill_w = 152 if is_r4 else 122
         draw.rounded_rectangle([W - 50 - pill_w, y + 13, W - 50, y + 47], radius=10, fill=pill_bg, outline=pill_out, width=2)
         draw.text((W - 50 - pill_w // 2, y + 30), pill_text, fill=pill_txt_col, font=f_pill, anchor="mm")
 
-        # Divider 1
         draw.line([(48, y + 58), (W - 48, y + 58)], fill="#1E293B", width=2)
 
-        # Slot 1 row (14:00-15:00)
         draw.text((60, y + 92), "14:00-15:00", fill="#94A3B8", font=f_time, anchor="lm")
         draw.text((285, y + 92), t1 or "—", fill="#FFFFFF", font=f_name, anchor="lm")
-        draw.text((685, y + 92), v1 or "—", fill="#FDE68A", font=f_name, anchor="lm")
-
-        # Divider 2
-        draw.line([(48, y + 125), (W - 48, y + 125)], fill="#172033", width=1)
-
-        # Slot 2 row (19:00-20:00)
-        draw.text((60, y + 159), "19:00-20:00", fill="#94A3B8", font=f_time, anchor="lm")
-        draw.text((285, y + 159), t2 or "—", fill="#BAE6FD", font=f_name, anchor="lm")
-        draw.text((685, y + 159), v2 or "—", fill="#FCD34D", font=f_name, anchor="lm")
-
-    # 4. FOOTER CARD
-    y_foot = y_start + 7 * (card_h + gap) + 4
-    draw.rounded_rectangle([32, y_foot, W - 32, H - 24], radius=14, fill="#10182B", outline="#24324D", width=2)
-    cy = (y_foot + H - 24) // 2
-    draw.text((W // 2, cy - 18), "Deadlines: 15:00 CET (Slot 1)  •  20:00 CET (Slot 2)", fill="#FBBF24", font=f_foot_b, anchor="mm")
-    draw.text((W // 2, cy + 18), "No-show = Slot forfeited to R4  |  All 19:00-20:00 = Donation Draw", fill="#94A3B8", font=f_foot, anchor="mm")
-
-    img.save(out_path, "PNG")
-    print(f"Weekly Schedule image generated: {out_path}")
-
-
-# --- MAIN PIPELINE ---
-def main():
-    doc_id, draw = get_latest_completed_draw()
-    if not draw:
-        print("No completed draw found in Firestore. Exiting cleanly.")
-        return
-
-    sh = gc.open_by_key(SHEET_ID)
-    ws = sh.worksheet("CALENDARIO")
-    rows = ws.get_all_values()
-
-    # 1. Trova la prima settimana con Fascia 2 (col E/F) vuota
-    target_idx = None
-    for i, r in enumerate(rows):
-        val = r[0].strip() if r else ""
-        if val.startswith("Lega ") and i + 6 < len(rows):
-            e_empty = all(not (rows[i + d][4].strip() if len(rows[i + d]) > 4 else "") for d in range(7))
-            if e_empty:
-                target_idx = i
-                break
-
-    if target_idx is None:
-        print("No empty week found in CALENDARIO for Slot 2.")
-        return
-
-    # 2. Raccogli chi è già in Fascia 1 (col C e D) questa settimana per evitare doppioni
-    week_rows = [list(rows[target_idx + d]) for d in range(7)]
-    slot1_used = set()
-    for wr in week_rows:
-        for col_i in (2, 3):
-            if len(wr) > col_i and wr[col_i].strip():
-                slot1_used.add(norm(wr[col_i]))
-
-    t_final = pick_with_reserves(draw.get("trainDrivers", []), draw.get("trainReserves", []), slot1_used, 7)
-    v_final = pick_with_reserves(
-        draw.get("vipWinners", []),
-        draw.get("vipReserves", []),
-        slot1_used | {norm(x) for x in t_final if x},
-        7,
-    )
-
-    # 3. Aggiorna CALENDARIO (Col E e F)
-    target_row_1based = target_idx + 1
-    batch_vals = [[t_final[d], v_final[d]] for d in range(7)]
-    ws.update(range_name=f"E{target_row_1based}:F{target_row_1based + 6}", values=batch_vals)
-    print(f"Updated CALENDARIO rows E{target_row_1based}:F{target_row_1based + 6}.")
-
-    # Aggiorna week_rows in memoria per disegnare l'immagine con i dati completi
-    for d in range(7):
-        while len(week_rows[d]) < 7:
-            week_rows[d].append("")
-        week_rows[d][4] = t_final[d]
-        week_rows[d][5] = v_final[d]
-
-    league_label = week_rows[0][0].strip()
-    mode_label = week_rows[0][6].strip() or "PUSH"
-
-    # 4. Genera le 2 immagini in inglese
-    res_path = "HALO_Draw_Results.png"
-    cal_path = "HALO_Weekly_Schedule.png"
-    generate_results_image(draw, res_path)
-    generate_calendar_image(week_rows, league_label, mode_label, cal_path)
-
-    # 5. Upload su Google Drive
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    upload_to_drive(res_path, f"HALO_Draw_Results_{date_str}.png")
-    upload_to_drive(cal_path, f"HALO_Weekly_Schedule_{date_str}.png")
-
-    # 6. Pulizia screenshot temporanei (senza toccare le grafiche HALO_)
-    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
-    files = drive_service.files().list(q=q, fields="files(id, name)").execute().get("files", [])
-    for f in files:
-        if not f["name"].startswith("HALO_"):
-            drive_service.files().update(fileId=f["id"], body={"trashed": True}).execute()
-            print(f"Moved temporary screenshot to trash: {f['name']}")
-
-
-if __name__ == "__main__":
-    main()
+        draw.text((685, y + 92), v1 or "—", fill="#FDE68A",
