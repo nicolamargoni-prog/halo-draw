@@ -40,9 +40,53 @@ def get_oauth_drive_service():
         token_uri="https://oauth2.googleapis.com/token",
         client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
         client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
-        scopes=["https://www.googleapis.com/auth/drive.file"],
+        scopes=["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive"],
     )
     return build("drive", "v3", credentials=oauth_creds)
+
+
+def get_parent_folder_id(oauth_drive, folder_id: str) -> str:
+    meta = oauth_drive.files().get(fileId=folder_id, fields="id, parents").execute()
+    parents = meta.get("parents") or []
+    return parents[0] if parents else folder_id
+
+
+def get_or_create_subfolder(oauth_drive, parent_folder_id: str, subfolder_name: str = "Old") -> str:
+    safe_name = subfolder_name.replace("'", "\\'")
+    q = (
+        f"'{parent_folder_id}' in parents and name = '{safe_name}' "
+        f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    res = oauth_drive.files().list(q=q, fields="files(id, name)", pageSize=10).execute()
+    files = res.get("files", [])
+    if files:
+        return files[0]["id"]
+
+    created = (
+        oauth_drive.files()
+        .create(
+            body={
+                "name": subfolder_name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [parent_folder_id],
+            },
+            fields="id",
+        )
+        .execute()
+    )
+    print(f"Created folder '{subfolder_name}' inside {parent_folder_id} (ID: {created['id']})")
+    return created["id"]
+
+
+def move_file_to_folder(oauth_drive, file_id: str, dest_folder_id: str):
+    meta = oauth_drive.files().get(fileId=file_id, fields="parents").execute()
+    prev_parents = ",".join(meta.get("parents") or [])
+    oauth_drive.files().update(
+        fileId=file_id,
+        addParents=dest_folder_id,
+        removeParents=prev_parents,
+        fields="id, parents",
+    ).execute()
 
 
 def norm(name: str) -> str:
@@ -80,16 +124,15 @@ def get_latest_completed_draw():
     return None, None
 
 
-def upload_to_drive(file_path, file_name):
-    oauth_drive = get_oauth_drive_service()
+def upload_to_drive(oauth_drive, file_path, file_name, folder_id):
     media = MediaFileUpload(file_path, mimetype="image/png", resumable=True)
-    file_metadata = {"name": file_name, "parents": [DRIVE_FOLDER_ID]}
+    file_metadata = {"name": file_name, "parents": [folder_id]}
     f = (
         oauth_drive.files()
         .create(body=file_metadata, media_body=media, fields="id, webViewLink")
         .execute()
     )
-    print(f"Uploaded '{file_name}' to Drive via OAuth (ID: {f['id']})")
+    print(f"Uploaded '{file_name}' to Drive folder {folder_id} (ID: {f['id']})")
     return f.get("webViewLink", "")
 
 
@@ -322,7 +365,7 @@ def main():
             week_rows[d].append("")
 
     # 2. Caso B per vincitori VS in Fascia 1 (Giovedì-Domenica -> d=3..6):
-    #    prima 4 posti Treno (col C), poi 4 posti VIP (col D), evitando chi è già in C/D (es. R4/R5 Lun-Mer).
+    #    prima 4 posti Treno (col C), poi 4 posti VIP (col D), evitando chi è già in C/D.
     vs_ranked = extract_vs_ranked_names(draw)
     slot1_used = set()
     for d in range(7):
@@ -378,21 +421,24 @@ def main():
     generate_results_image(draw, res_path)
     generate_calendar_image(week_rows, league_label, mode_label, cal_path)
 
-    # 6. Upload su Google Drive tramite OAuth
+    # 6. Upload su Google Drive nella cartella padre di Donazioni
+    oauth_drive = get_oauth_drive_service()
+    parent_folder_id = get_parent_folder_id(oauth_drive, DRIVE_FOLDER_ID)
     date_str = datetime.now().strftime("%Y-%m-%d")
-    upload_to_drive(res_path, f"HALO_Draw_Results_{date_str}.png")
-    upload_to_drive(cal_path, f"HALO_Weekly_Schedule_{date_str}.png")
+    upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", parent_folder_id)
+    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", parent_folder_id)
 
-    # 7. Pulizia screenshot temporanei (senza toccare le grafiche HALO_)
+    # 7. Sposta gli screenshot in 'Old' (creandola sotto DRIVE_FOLDER_ID se manca)
+    old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
     q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
-    files = drive_service.files().list(q=q, fields="files(id, name)").execute().get("files", [])
+    files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
     for f in files:
         if not f["name"].startswith("HALO_"):
             try:
-                drive_service.files().update(fileId=f["id"], body={"trashed": True}).execute()
-                print(f"Moved temporary screenshot to trash: {f['name']}")
+                move_file_to_folder(oauth_drive, f["id"], old_folder_id)
+                print(f"Moved screenshot '{f['name']}' to Old.")
             except Exception as e:
-                print(f"Skipped trashing {f['name']}: {e}")
+                print(f"Could not move {f['name']} to Old: {e}")
 
 
 if __name__ == "__main__":
