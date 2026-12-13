@@ -45,52 +45,16 @@ def get_oauth_drive_service():
     return build("drive", "v3", credentials=oauth_creds)
 
 
-def get_parent_folder_id(folder_id: str) -> str:
+def resolve_parent_folder_id(folder_id: str) -> str:
     try:
         meta = drive_service.files().get(fileId=folder_id, fields="id, parents").execute()
         parents = meta.get("parents") or []
-        return parents[0] if parents else folder_id
+        if parents:
+            print(f"Resolved parent folder ID: {parents[0]}")
+            return parents[0]
     except Exception as e:
-        print(f"Could not read parent of {folder_id}, falling back to same folder: {e}")
-        return folder_id
-
-
-def get_or_create_subfolder(oauth_drive, parent_folder_id: str, subfolder_name: str = "Old") -> str:
-    safe_name = subfolder_name.replace("'", "\\'")
-    q = (
-        f"'{parent_folder_id}' in parents and name = '{safe_name}' "
-        f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-    )
-    res = oauth_drive.files().list(q=q, fields="files(id, name)", pageSize=10).execute()
-    files = res.get("files", [])
-    if files:
-        return files[0]["id"]
-
-    created = (
-        oauth_drive.files()
-        .create(
-            body={
-                "name": subfolder_name,
-                "mimeType": "application/vnd.google-apps.folder",
-                "parents": [parent_folder_id],
-            },
-            fields="id",
-        )
-        .execute()
-    )
-    print(f"Created folder '{subfolder_name}' inside {parent_folder_id} (ID: {created['id']})")
-    return created["id"]
-
-
-def move_file_to_folder(oauth_drive, file_id: str, dest_folder_id: str):
-    meta = oauth_drive.files().get(fileId=file_id, fields="parents").execute()
-    prev_parents = ",".join(meta.get("parents") or [])
-    oauth_drive.files().update(
-        fileId=file_id,
-        addParents=dest_folder_id,
-        removeParents=prev_parents,
-        fields="id, parents",
-    ).execute()
+        print(f"Warning: could not resolve parent folder via SA ({e}). Using DRIVE_FOLDER_ID.")
+    return folder_id
 
 
 def norm(name: str) -> str:
@@ -141,7 +105,6 @@ def upload_to_drive(oauth_drive, file_path, file_name, folder_id):
 
 
 def pick_with_reserves(primary, reserves, blocked_set, count=7):
-    """Seleziona 'count' giocatori evitando chi è già bloccato."""
     chosen = []
     used = set(blocked_set)
     for name in list(primary) + list(reserves):
@@ -158,7 +121,6 @@ def pick_with_reserves(primary, reserves, blocked_set, count=7):
 
 
 def extract_vs_ranked_names(draw_data):
-    """Restituisce i nomi di vsEntries ordinati per rank crescente."""
     entries = draw_data.get("vsEntries") or []
     sorted_entries = sorted(
         [e for e in entries if isinstance(e, dict) and str(e.get("name", "")).strip()],
@@ -184,7 +146,6 @@ def short_dd_mm(date_str: str) -> str:
     return date_str.strip()
 
 
-# --- IMAGE 1: OFFICIAL DRAW RESULTS (ENGLISH, MATCHING DARK STYLE) ---
 def generate_results_image(draw_data, out_path):
     W, H = 1080, 1920
     img = Image.new("RGB", (W, H), "#090E1A")
@@ -242,7 +203,6 @@ def generate_results_image(draw_data, out_path):
     print(f"Results image generated: {out_path}")
 
 
-# --- IMAGE 2: WEEKLY TRAIN & VIP SCHEDULE (1:1 MATCH WITH MOBILE_V2) ---
 def generate_calendar_image(week_rows, league_label, mode_label, out_path):
     W, H = 1080, 1920
     img = Image.new("RGB", (W, H), "#090E1A")
@@ -336,7 +296,6 @@ def generate_calendar_image(week_rows, league_label, mode_label, out_path):
     print(f"Weekly Schedule image generated: {out_path}")
 
 
-# --- MAIN PIPELINE ---
 def main():
     doc_id, draw = get_latest_completed_draw()
     if not draw:
@@ -349,7 +308,6 @@ def main():
     ws = sh.worksheet("CALENDARIO")
     rows = ws.get_all_values()
 
-    # 1. Trova la prima settimana con Fascia 2 (col E/F) vuota
     target_idx = None
     for i, r in enumerate(rows):
         val = r[0].strip() if r else ""
@@ -368,8 +326,6 @@ def main():
         while len(week_rows[d]) < 7:
             week_rows[d].append("")
 
-    # 2. Caso B per vincitori VS in Fascia 1 (Giovedì-Domenica -> d=3..6):
-    #    prima 4 posti Treno (col C), poi 4 posti VIP (col D), evitando chi è già in C/D.
     vs_ranked = extract_vs_ranked_names(draw)
     slot1_used = set()
     for d in range(7):
@@ -391,7 +347,6 @@ def main():
             week_rows[d][3] = vs_vip[idx_vs]
             vs_updated = True
 
-    # 3. Calcola Fascia 2 (col E/F) evitando chi è ora presente in Fascia 1 (col C/D) della settimana
     slot1_all = set()
     for d in range(7):
         for col_i in (2, 3):
@@ -410,7 +365,6 @@ def main():
         week_rows[d][4] = t_final[d]
         week_rows[d][5] = v_final[d]
 
-    # 4. Aggiorna CALENDARIO (Col C:F per le 7 righe della settimana)
     target_row_1based = target_idx + 1
     batch_c_to_f = [[week_rows[d][2], week_rows[d][3], week_rows[d][4], week_rows[d][5]] for d in range(7)]
     ws.update(range_name=f"C{target_row_1based}:F{target_row_1based + 6}", values=batch_c_to_f)
@@ -419,33 +373,51 @@ def main():
     league_label = week_rows[0][0].strip()
     mode_label = week_rows[0][6].strip() or draw.get("vsType") or "PUSH"
 
-    # 5. Genera le 2 immagini in inglese
     res_path = "HALO_Draw_Results.png"
     cal_path = "HALO_Weekly_Schedule.png"
     generate_results_image(draw, res_path)
     generate_calendar_image(week_rows, league_label, mode_label, cal_path)
 
-    # 6. Upload su Google Drive nella cartella padre di Donazioni
     oauth_drive = get_oauth_drive_service()
-    parent_folder_id = get_parent_folder_id(DRIVE_FOLDER_ID)
+    dest_folder_id = resolve_parent_folder_id(DRIVE_FOLDER_ID)
     date_str = datetime.now().strftime("%Y-%m-%d")
-    upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", parent_folder_id)
-    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", parent_folder_id)
+    upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", dest_folder_id)
+    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", dest_folder_id)
 
-    # 7. Sposta gli screenshot in 'Old' (creandola sotto DRIVE_FOLDER_ID se manca)
     try:
-        old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
         q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
         files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
-        for f in files:
-            if not f["name"].startswith("HALO_"):
-                try:
-                    move_file_to_folder(oauth_drive, f["id"], old_folder_id)
-                    print(f"Moved screenshot '{f['name']}' to Old.")
-                except Exception as e:
-                    print(f"Could not move {f['name']} to Old: {e}")
+        shots = [f for f in files if not f["name"].startswith("HALO_")]
+        if shots:
+            old_q = (
+                f"'{DRIVE_FOLDER_ID}' in parents and name = 'Old' "
+                f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+            )
+            old_list = oauth_drive.files().list(q=old_q, fields="files(id)").execute().get("files", [])
+            if old_list:
+                old_id = old_list[0]["id"]
+            else:
+                old_id = (
+                    oauth_drive.files()
+                    .create(
+                        body={
+                            "name": "Old",
+                            "mimeType": "application/vnd.google-apps.folder",
+                            "parents": [DRIVE_FOLDER_ID],
+                        },
+                        fields="id",
+                    )
+                    .execute()["id"]
+                )
+            for f in shots:
+                meta = oauth_drive.files().get(fileId=f["id"], fields="parents").execute()
+                prev = ",".join(meta.get("parents") or [])
+                oauth_drive.files().update(fileId=f["id"], addParents=old_id, removeParents=prev).execute()
+                print(f"Moved screenshot '{f['name']}' to Old.")
+        else:
+            print("No screenshots visible under drive.file scope to move to Old.")
     except Exception as e:
-        print(f"Could not access or create 'Old' folder under Donazioni: {e}")
+        print(f"Info: skipping screenshot move to Old under drive.file scope ({e}).")
 
 
 if __name__ == "__main__":
