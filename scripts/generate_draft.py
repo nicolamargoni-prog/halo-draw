@@ -3,7 +3,9 @@ import json
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime
+from difflib import SequenceMatcher
 from google import genai
 from google.genai import types
 from google.genai.errors import ClientError, ServerError
@@ -99,8 +101,99 @@ def load_font(size: int, bold: bool = False):
     return ImageFont.load_default()
 
 
+# --- NORMALIZZAZIONE & CANONICALIZZAZIONE ANTI-HOMOGLYPH ---
+HOMOGLYPH_MAP = str.maketrans({
+    # Maiuscole / simboli simili
+    "Ξ": "E", "Ε": "E", "Е": "E", "€": "E",
+    "§": "S", "Ѕ": "S", "$": "S",
+    "Ϡ": "X", "Χ": "X", "Х": "X", "×": "X",
+    "Η": "H", "Н": "H",
+    "Α": "A", "А": "A",
+    "Β": "B", "В": "B",
+    "С": "C", "Ϲ": "C",
+    "І": "I", "Ι": "I", "Ӏ": "I",
+    "Κ": "K", "К": "K",
+    "Μ": "M", "М": "M",
+    "О": "O", "Ο": "O", "0": "O",
+    "Р": "P", "Ρ": "P",
+    "Τ": "T", "Т": "T",
+    "Υ": "Y", "У": "Y",
+    "Ζ": "Z",
+    # Minuscole / simboli simili
+    "н": "N", "η": "N",
+    "α": "A", "а": "A",
+    "σ": "O", "о": "O", "ο": "O",
+    "χ": "X", "х": "X",
+    "е": "E", "ε": "E",
+    "с": "C",
+    "і": "I", "ı": "I",
+    "к": "K",
+    "м": "M",
+    "р": "P",
+    "т": "T",
+    "у": "Y",
+    "ѕ": "S",
+})
+
+
 def norm(name: str) -> str:
     return re.sub(r"\s+", " ", name.strip()).lower()
+
+
+def skeleton_key(name: str) -> str:
+    """Chiave canonica anti-homoglyph (es. EL RUBESH / ΞL RUBΞSн / ΞL RUBE§H -> ELRUBESH)."""
+    if not name:
+        return ""
+    s = unicodedata.normalize("NFKC", name.strip())
+    s = s.translate(HOMOGLYPH_MAP)
+    s = "".join(
+        ch for ch in unicodedata.normalize("NFD", s)
+        if unicodedata.category(ch) != "Mn"
+    )
+    s = s.upper()
+    s = re.sub(r"[^A-Z0-9]+", "", s)
+    return s
+
+
+def get_official_allies_list(cols) -> list[str]:
+    return cols.get("R4", []) + cols.get("R3", []) + cols.get("R2", [])
+
+
+def resolve_to_official_ally(raw_name: str, official_allies: list[str], threshold: float = 0.86) -> str:
+    """Riconduce qualsiasi variante OCR/Unicode al nome ufficiale esatto nella scheda ALLEATI."""
+    cleaned = re.sub(r"\s+", " ", str(raw_name or "").strip())
+    if not cleaned:
+        return ""
+
+    # 1. Match esatto (case-insensitive)
+    for ally in official_allies:
+        if cleaned.casefold() == ally.casefold():
+            return ally
+
+    # 2. Match esatto tramite skeleton_key anti-homoglyph
+    target_key = skeleton_key(cleaned)
+    if target_key:
+        for ally in official_allies:
+            if skeleton_key(ally) == target_key:
+                return ally
+
+    # 3. Fallback fuzzy su skeleton_key per piccole imprecisioni OCR
+    best_ally = None
+    best_score = 0.0
+    if len(target_key) >= 4:
+        for ally in official_allies:
+            ally_key = skeleton_key(ally)
+            if not ally_key:
+                continue
+            score = SequenceMatcher(None, target_key, ally_key).ratio()
+            if score > best_score:
+                best_score = score
+                best_ally = ally
+
+    if best_ally and best_score >= threshold:
+        return best_ally
+
+    return cleaned
 
 
 def extract_league_prefix(col_a_value: str) -> str:
@@ -196,7 +289,8 @@ def build_members_map(cols):
     members = {}
     for rank in ("R4", "R3", "R2"):
         for name in cols[rank]:
-            members[norm(name)] = {"name": name, "rank": rank}
+            sk = skeleton_key(name) or norm(name)
+            members[sk] = {"name": name, "rank": rank}
     return members
 
 
@@ -205,17 +299,26 @@ def update_alleati_with_r2(ws, cols, r2_extracted):
     if not r2_extracted:
         return cols
 
-    new_r2_map = {norm(n): n.strip() for n in r2_extracted if n.strip()}
+    official_allies = get_official_allies_list(cols)
+    new_r2_map = {}
+    for raw_n in r2_extracted:
+        if not raw_n.strip():
+            continue
+        resolved = resolve_to_official_ally(raw_n, official_allies)
+        sk = skeleton_key(resolved) or norm(resolved)
+        new_r2_map[sk] = resolved
+
     old_r2 = list(cols["R2"])
 
-    new_r4 = [n for n in cols["R4"] if norm(n) not in new_r2_map]
-    new_r3 = [n for n in cols["R3"] if norm(n) not in new_r2_map]
+    new_r4 = [n for n in cols["R4"] if (skeleton_key(n) or norm(n)) not in new_r2_map]
+    new_r3 = [n for n in cols["R3"] if (skeleton_key(n) or norm(n)) not in new_r2_map]
 
-    r4_r3_keys = {norm(n) for n in new_r4 + new_r3}
+    r4_r3_keys = {(skeleton_key(n) or norm(n)) for n in new_r4 + new_r3}
     for old_name in old_r2:
-        if norm(old_name) not in new_r2_map and norm(old_name) not in r4_r3_keys:
+        sk_old = skeleton_key(old_name) or norm(old_name)
+        if sk_old not in new_r2_map and sk_old not in r4_r3_keys:
             new_r3.append(old_name)
-            r4_r3_keys.add(norm(old_name))
+            r4_r3_keys.add(sk_old)
 
     existing_map = build_members_map(cols)
     new_r2 = [
@@ -313,7 +416,7 @@ def extract_all_from_drive():
                 pts = int(float(item.get("points", 0) or 0))
                 if not n:
                     continue
-                k = norm(n)
+                k = skeleton_key(n) or norm(n)
                 if k not in donations or pts > donations[k]["points"]:
                     donations[k] = {"name": n, "points": pts}
 
@@ -326,7 +429,7 @@ def extract_all_from_drive():
                 rk = int(item.get("rank", 999) or 999)
                 if not n:
                     continue
-                k = norm(n)
+                k = skeleton_key(n) or norm(n)
                 if k not in vs_entries or pts > vs_entries[k]["points"]:
                     vs_entries[k] = {"name": n, "points": pts, "rank": rk}
 
@@ -395,24 +498,31 @@ def validate_extracted_data(donations, vs_list, r2_names):
 
 
 def build_candidate_pools(donations, cols, r2_names):
-    """Costruisce i pool Train (>= 75.000, minimo 14) e VIP (50.000-74.999) escludendo R2/R1."""
-    r2_keys = {norm(n) for n in r2_names}
-    if not r2_keys:
-        r2_keys = {norm(n) for n in cols.get("R2", [])}
+    """Costruisce i pool Train (>= 75.000, minimo 14) e VIP (50.000-74.999) escludendo R2/R1 con matching canonico."""
+    official_allies = get_official_allies_list(cols)
 
-    members_map = build_members_map(cols)
-    eligible = []
+    r2_keys = set()
+    for n in r2_names:
+        resolved = resolve_to_official_ally(n, official_allies)
+        r2_keys.add(skeleton_key(resolved) or norm(resolved))
+    if not r2_keys:
+        r2_keys = {(skeleton_key(n) or norm(n)) for n in cols.get("R2", [])}
+
+    eligible_by_key = {}
 
     for item in donations:
-        name = item["name"].strip()
+        raw_name = item["name"].strip()
         pts = int(item.get("points", 0) or 0)
-        key = norm(name)
-        if not name or pts < VIP_MIN or key in r2_keys:
+        if not raw_name or pts < VIP_MIN:
             continue
-        official_name = members_map[key]["name"] if key in members_map else name
-        eligible.append({"name": official_name, "points": pts})
+        official_name = resolve_to_official_ally(raw_name, official_allies)
+        sk = skeleton_key(official_name) or norm(official_name)
+        if sk in r2_keys:
+            continue
+        if sk not in eligible_by_key or pts > eligible_by_key[sk]["points"]:
+            eligible_by_key[sk] = {"name": official_name, "points": pts}
 
-    eligible.sort(key=lambda x: -x["points"])
+    eligible = sorted(eligible_by_key.values(), key=lambda x: -x["points"])
 
     above_train = [x for x in eligible if x["points"] >= TRAIN_THRESHOLD]
     if len(above_train) >= MIN_TRAIN_POOL:
@@ -420,16 +530,16 @@ def build_candidate_pools(donations, cols, r2_names):
     else:
         train_items = eligible[:MIN_TRAIN_POOL]
 
-    train_keys = {norm(x["name"]) for x in train_items}
+    train_keys = {(skeleton_key(x["name"]) or norm(x["name"])) for x in train_items}
     vip_items = [
         x for x in eligible
-        if norm(x["name"]) not in train_keys and x["points"] >= VIP_MIN
+        if (skeleton_key(x["name"]) or norm(x["name"])) not in train_keys and x["points"] >= VIP_MIN
     ]
 
     return [x["name"] for x in train_items], [x["name"] for x in vip_items]
 
 
-def get_next_week_r4_slot1_names(sh):
+def get_next_week_r4_slot1_names(sh, official_allies: list[str]):
     """Legge i nomi R4/R5 già assegnati in Fascia 1 (Lun-Mer) della prossima settimana vuota in CALENDARIO."""
     ws = sh.worksheet("CALENDARIO")
     rows = ws.get_all_values()
@@ -443,23 +553,31 @@ def get_next_week_r4_slot1_names(sh):
                     row_d = rows[i + d]
                     for col_i in (2, 3):
                         if len(row_d) > col_i and row_d[col_i].strip():
-                            used.add(norm(row_d[col_i]))
+                            resolved = resolve_to_official_ally(row_d[col_i], official_allies)
+                            used.add(skeleton_key(resolved) or norm(resolved))
                 return used
     return set()
 
 
-def classify_vs_candidates(vs_list, r4_slot1_used):
-    """Classifica i candidati VS escludendo R4/R5 già in Fascia 1: #1-#4 TRAIN, #5-#8 VIP, #9+ RESERVE."""
+def classify_vs_candidates(vs_list, r4_slot1_used, official_allies: list[str]):
+    """Classifica i candidati VS normalizzati su ALLEATI escludendo R4/R5 già in Fascia 1."""
     sorted_vs = sorted(
         [e for e in vs_list if isinstance(e, dict) and str(e.get("name", "")).strip()],
         key=lambda x: x.get("rank", 999999),
     )
     out = []
+    seen_vs_keys = set()
     eligible_idx = 0
+
     for item in sorted_vs:
-        name = str(item["name"]).strip()
-        k = norm(name)
-        if k in r4_slot1_used:
+        raw_name = str(item["name"]).strip()
+        official_name = resolve_to_official_ally(raw_name, official_allies)
+        sk = skeleton_key(official_name) or norm(official_name)
+        if not sk or sk in seen_vs_keys:
+            continue
+        seen_vs_keys.add(sk)
+
+        if sk in r4_slot1_used:
             role = "R4 SLOT 1"
         else:
             eligible_idx += 1
@@ -469,9 +587,10 @@ def classify_vs_candidates(vs_list, r4_slot1_used):
                 role = f"VIP #{eligible_idx - 4}"
             else:
                 role = f"RESERVE #{eligible_idx - 8}"
+
         out.append({
             "rank": item.get("rank", len(out) + 1),
-            "name": name,
+            "name": official_name,
             "points": int(item.get("points", 0) or 0),
             "role": role,
         })
@@ -622,9 +741,11 @@ def main():
     if r2_names:
         cols = update_alleati_with_r2(ws_alleati, cols, r2_names)
 
+    official_allies = get_official_allies_list(cols)
+
     train_candidates, vip_candidates = build_candidate_pools(donations, cols, r2_names)
-    r4_slot1_used = get_next_week_r4_slot1_names(sh)
-    vs_classified = classify_vs_candidates(vs_list, r4_slot1_used)
+    r4_slot1_used = get_next_week_r4_slot1_names(sh, official_allies)
+    vs_classified = classify_vs_candidates(vs_list, r4_slot1_used, official_allies)
 
     upsert_weekly_draft(train_candidates, vip_candidates, vs_classified, vs_type)
 
