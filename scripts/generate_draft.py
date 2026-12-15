@@ -155,12 +155,27 @@ def skeleton_key(name: str) -> str:
     return s
 
 
+def _trailing_digits(s: str) -> str:
+    m = re.search(r"(\d+)$", s)
+    return m.group(1) if m else ""
+
+
 def get_official_allies_list(cols) -> list[str]:
     return cols.get("R4", []) + cols.get("R3", []) + cols.get("R2", [])
 
 
-def resolve_to_official_ally(raw_name: str, official_allies: list[str], threshold: float = 0.86) -> str:
-    """Riconduce qualsiasi variante OCR/Unicode al nome ufficiale esatto nella scheda ALLEATI."""
+def resolve_to_official_ally(
+    raw_name: str,
+    official_allies: list[str],
+    auto_threshold: float = 0.88,
+    warn_threshold: float = 0.78,
+    warnings_out: list[str] | None = None,
+) -> str:
+    """
+    1) Match esatto o skeleton_key identico -> risolve silenziosamente.
+    2) Fuzzy >= auto_threshold (senza conflitto di numeri finali) -> risolve + emette warning.
+    3) Fuzzy tra warn_threshold e auto_threshold (o numeri finali diversi) -> NON fonde, emette avviso.
+    """
     cleaned = re.sub(r"\s+", " ", str(raw_name or "").strip())
     if not cleaned:
         return ""
@@ -170,16 +185,17 @@ def resolve_to_official_ally(raw_name: str, official_allies: list[str], threshol
         if cleaned.casefold() == ally.casefold():
             return ally
 
-    # 2. Match esatto tramite skeleton_key anti-homoglyph
+    # 2. Match esatto su skeleton_key anti-homoglyph (certo)
     target_key = skeleton_key(cleaned)
     if target_key:
         for ally in official_allies:
             if skeleton_key(ally) == target_key:
                 return ally
 
-    # 3. Fallback fuzzy su skeleton_key per piccole imprecisioni OCR
+    # 3. Valutazione fuzzy su skeleton_key
     best_ally = None
     best_score = 0.0
+    best_ally_key = ""
     if len(target_key) >= 4:
         for ally in official_allies:
             ally_key = skeleton_key(ally)
@@ -189,9 +205,26 @@ def resolve_to_official_ally(raw_name: str, official_allies: list[str], threshol
             if score > best_score:
                 best_score = score
                 best_ally = ally
+                best_ally_key = ally_key
 
-    if best_ally and best_score >= threshold:
-        return best_ally
+    if best_ally:
+        same_digits = _trailing_digits(target_key) == _trailing_digits(best_ally_key)
+
+        if best_score >= auto_threshold and same_digits:
+            msg = f"Auto-match ({best_score:.0%}): '{cleaned}' -> '{best_ally}'"
+            print(f"  [WARNING] {msg}")
+            if warnings_out is not None and msg not in warnings_out:
+                warnings_out.append(msg)
+            return best_ally
+
+        if best_score >= warn_threshold:
+            msg = (
+                f"Verifica nome ({best_score:.0%}): '{cleaned}' simile a '{best_ally}' "
+                f"(non unito in automatico)"
+            )
+            print(f"  [ALERT] {msg}")
+            if warnings_out is not None and msg not in warnings_out:
+                warnings_out.append(msg)
 
     return cleaned
 
@@ -294,7 +327,7 @@ def build_members_map(cols):
     return members
 
 
-def update_alleati_with_r2(ws, cols, r2_extracted):
+def update_alleati_with_r2(ws, cols, r2_extracted, warnings_out=None):
     """Aggiorna la colonna R2 di ALLEATI con i nomi letti dagli screenshot R2/R1."""
     if not r2_extracted:
         return cols
@@ -304,7 +337,7 @@ def update_alleati_with_r2(ws, cols, r2_extracted):
     for raw_n in r2_extracted:
         if not raw_n.strip():
             continue
-        resolved = resolve_to_official_ally(raw_n, official_allies)
+        resolved = resolve_to_official_ally(raw_n, official_allies, warnings_out=warnings_out)
         sk = skeleton_key(resolved) or norm(resolved)
         new_r2_map[sk] = resolved
 
@@ -447,10 +480,11 @@ def extract_all_from_drive():
 
 
 # --- 4. PRE-FLIGHT VALIDATION & FIRESTORE STATUS ---
-def write_drive_check(state: str, message: str, counts: dict):
+def write_drive_check(state: str, message: str, counts: dict, warnings: list[str] | None = None):
     db.collection("draws").document("drive_check").set({
         "status": state,  # "OK" | "BLOCKED" | "CONFIRM_R2"
         "message": message,
+        "warnings": warnings or [],
         "donationsCount": counts.get("donations", 0),
         "vsCount": counts.get("vs", 0),
         "r2Count": counts.get("r2", 0),
@@ -489,21 +523,16 @@ def validate_extracted_data(donations, vs_list, r2_names):
         print(msg)
         return False
 
-    write_drive_check(
-        "OK",
-        f"Validazione superata: {len(donations)} Donazioni, {len(vs_list)} VS, {len(r2_names)} R1/R2.",
-        counts,
-    )
     return True
 
 
-def build_candidate_pools(donations, cols, r2_names):
+def build_candidate_pools(donations, cols, r2_names, warnings_out=None):
     """Costruisce i pool Train (>= 75.000, minimo 14) e VIP (50.000-74.999) escludendo R2/R1 con matching canonico."""
     official_allies = get_official_allies_list(cols)
 
     r2_keys = set()
     for n in r2_names:
-        resolved = resolve_to_official_ally(n, official_allies)
+        resolved = resolve_to_official_ally(n, official_allies, warnings_out=warnings_out)
         r2_keys.add(skeleton_key(resolved) or norm(resolved))
     if not r2_keys:
         r2_keys = {(skeleton_key(n) or norm(n)) for n in cols.get("R2", [])}
@@ -515,7 +544,7 @@ def build_candidate_pools(donations, cols, r2_names):
         pts = int(item.get("points", 0) or 0)
         if not raw_name or pts < VIP_MIN:
             continue
-        official_name = resolve_to_official_ally(raw_name, official_allies)
+        official_name = resolve_to_official_ally(raw_name, official_allies, warnings_out=warnings_out)
         sk = skeleton_key(official_name) or norm(official_name)
         if sk in r2_keys:
             continue
@@ -559,7 +588,7 @@ def get_next_week_r4_slot1_names(sh, official_allies: list[str]):
     return set()
 
 
-def classify_vs_candidates(vs_list, r4_slot1_used, official_allies: list[str]):
+def classify_vs_candidates(vs_list, r4_slot1_used, official_allies: list[str], warnings_out=None):
     """Classifica i candidati VS normalizzati su ALLEATI escludendo R4/R5 già in Fascia 1."""
     sorted_vs = sorted(
         [e for e in vs_list if isinstance(e, dict) and str(e.get("name", "")).strip()],
@@ -571,7 +600,7 @@ def classify_vs_candidates(vs_list, r4_slot1_used, official_allies: list[str]):
 
     for item in sorted_vs:
         raw_name = str(item["name"]).strip()
-        official_name = resolve_to_official_ally(raw_name, official_allies)
+        official_name = resolve_to_official_ally(raw_name, official_allies, warnings_out=warnings_out)
         sk = skeleton_key(official_name) or norm(official_name)
         if not sk or sk in seen_vs_keys:
             continue
@@ -694,7 +723,7 @@ def generate_candidates_image(train_candidates, vip_candidates, vs_classified, v
     print(f"Candidates image generated: {out_path}")
 
 
-def upsert_weekly_draft(train_candidates, vip_candidates, vs_list, vs_type):
+def upsert_weekly_draft(train_candidates, vip_candidates, vs_list, vs_type, warnings=None):
     """Aggiorna la bozza DRAFT esistente (mantenendo i parametri configurati) o ne crea una nuova."""
     existing_drafts = list(
         db.collection("draws").where("status", "==", "DRAFT").limit(1).stream()
@@ -707,6 +736,7 @@ def upsert_weekly_draft(train_candidates, vip_candidates, vs_list, vs_type):
             "vipCandidates": vip_candidates,
             "vsEntries": vs_list,
             "vsType": vs_type or "",
+            "matchWarnings": warnings or [],
             "updatedAt": firestore.SERVER_TIMESTAMP,
         })
         print(f"Bozza DRAFT aggiornata ({doc_ref.id}): Train={len(train_candidates)}, VIP={len(vip_candidates)}")
@@ -718,6 +748,7 @@ def upsert_weekly_draft(train_candidates, vip_candidates, vs_list, vs_type):
             "vipCandidates": vip_candidates,
             "vsEntries": vs_list,
             "vsType": vs_type or "",
+            "matchWarnings": warnings or [],
             "trainCount": 7,
             "trainReserveCount": 5,
             "vipCount": 7,
@@ -736,18 +767,25 @@ def main():
     if not validate_extracted_data(donations, vs_list, r2_names):
         return
 
+    match_warnings = []
     sh = gc.open_by_key(SHEET_ID)
     ws_alleati, cols = load_alleati(sh)
     if r2_names:
-        cols = update_alleati_with_r2(ws_alleati, cols, r2_names)
+        cols = update_alleati_with_r2(ws_alleati, cols, r2_names, warnings_out=match_warnings)
 
     official_allies = get_official_allies_list(cols)
 
-    train_candidates, vip_candidates = build_candidate_pools(donations, cols, r2_names)
+    train_candidates, vip_candidates = build_candidate_pools(donations, cols, r2_names, warnings_out=match_warnings)
     r4_slot1_used = get_next_week_r4_slot1_names(sh, official_allies)
-    vs_classified = classify_vs_candidates(vs_list, r4_slot1_used, official_allies)
+    vs_classified = classify_vs_candidates(vs_list, r4_slot1_used, official_allies, warnings_out=match_warnings)
 
-    upsert_weekly_draft(train_candidates, vip_candidates, vs_classified, vs_type)
+    counts = {"donations": len(donations), "vs": len(vs_list), "r2": len(r2_names)}
+    status_msg = f"Validazione superata: {len(donations)} Donazioni, {len(vs_list)} VS, {len(r2_names)} R1/R2."
+    if match_warnings:
+        status_msg += " | AVVISI NOMI: " + " ; ".join(match_warnings)
+    write_drive_check("OK", status_msg, counts, warnings=match_warnings)
+
+    upsert_weekly_draft(train_candidates, vip_candidates, vs_classified, vs_type, warnings=match_warnings)
 
     # Genera e carica l'immagine dei candidati nella cartella padre di Donazioni ("00. Last War")
     if os.environ.get("GDRIVE_REFRESH_TOKEN"):
