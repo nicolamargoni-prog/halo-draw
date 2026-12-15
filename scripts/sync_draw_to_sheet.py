@@ -1,18 +1,14 @@
-import io
 import json
 import os
 import re
-import time
 import unicodedata
 from datetime import datetime
 from difflib import SequenceMatcher
-from google import genai
-from google.genai import types
-from google.genai.errors import ClientError, ServerError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaFileUpload
+from google.cloud.firestore_v1.base_query import FieldFilter
 import gspread
 import firebase_admin
 from firebase_admin import credentials, firestore
@@ -20,34 +16,22 @@ from PIL import Image, ImageDraw, ImageFont
 
 # --- CONFIG ---
 SA_INFO = json.loads(os.environ["GCP_SA_KEY"])
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"].strip()
+DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"].strip()  # Cartella "Donazioni"
 SHEET_ID = os.environ["SHEET_ID"].strip()
 
-PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip()
-REQUEST_INTERVAL_SECONDS = float(os.environ.get("GEMINI_MIN_INTERVAL", "4.5"))
-
-MIN_TRAIN_POOL = 14
-TRAIN_THRESHOLD = 75000
-VIP_MIN = 50000
-LEAGUE_LIMIT = 4
-
 SCOPES = [
-    "https://www.googleapis.com/auth/drive.readonly",
     "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/datastore",
 ]
 
-# --- 1. INIT CLIENTS ---
+# --- INIT CLIENTS ---
 google_creds = service_account.Credentials.from_service_account_info(SA_INFO, scopes=SCOPES)
-drive_service = build("drive", "v3", credentials=google_creds)
 gc = gspread.authorize(google_creds)
 
 if not firebase_admin._apps:
     firebase_admin.initialize_app(credentials.Certificate(SA_INFO))
 db = firestore.client()
-
-genai_client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 def get_oauth_drive_service():
@@ -71,34 +55,42 @@ def get_parent_folder_id(oauth_drive, folder_id: str) -> str:
     return folder_id
 
 
-def upload_to_drive(oauth_drive, file_path: str, file_name: str, folder_id: str):
-    media = MediaFileUpload(file_path, mimetype="image/png", resumable=True)
-    file_metadata = {"name": file_name, "parents": [folder_id]}
-    f = (
+def get_or_create_subfolder(oauth_drive, parent_folder_id: str, subfolder_name: str = "Old") -> str:
+    safe_name = subfolder_name.replace("'", "\\'")
+    q = (
+        f"'{parent_folder_id}' in parents and name = '{safe_name}' "
+        f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    res = oauth_drive.files().list(q=q, fields="files(id, name)", pageSize=10).execute()
+    files = res.get("files", [])
+    if files:
+        return files[0]["id"]
+
+    created = (
         oauth_drive.files()
-        .create(body=file_metadata, media_body=media, fields="id, webViewLink")
+        .create(
+            body={
+                "name": subfolder_name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [parent_folder_id],
+            },
+            fields="id",
+        )
         .execute()
     )
-    print(f"Uploaded '{file_name}' to Drive folder {folder_id} (ID: {f['id']})")
-    return f.get("webViewLink", "")
+    print(f"Created subfolder '{subfolder_name}' inside {parent_folder_id} (ID: {created['id']})")
+    return created["id"]
 
 
-def load_font(size: int, bold: bool = False):
-    paths = (
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        ]
-    )
-    for p in paths:
-        if os.path.exists(p):
-            return ImageFont.truetype(p, size)
-    return ImageFont.load_default()
+def move_file_to_folder(oauth_drive, file_id: str, dest_folder_id: str):
+    meta = oauth_drive.files().get(fileId=file_id, fields="parents").execute()
+    prev_parents = ",".join(meta.get("parents") or [])
+    oauth_drive.files().update(
+        fileId=file_id,
+        addParents=dest_folder_id,
+        removeParents=prev_parents,
+        fields="id, parents",
+    ).execute()
 
 
 # --- NORMALIZZAZIONE & CANONICALIZZAZIONE ANTI-HOMOGLYPH ---
@@ -137,14 +129,14 @@ HOMOGLYPH_MAP = str.maketrans({
 
 
 def norm(name: str) -> str:
-    return re.sub(r"\s+", " ", name.strip()).lower()
+    return re.sub(r"\s+", " ", str(name).strip()).lower()
 
 
 def skeleton_key(name: str) -> str:
     """Chiave canonica anti-homoglyph (es. EL RUBESH / ΞL RUBΞSн / ΞL RUBE§H -> ELRUBESH)."""
     if not name:
         return ""
-    s = unicodedata.normalize("NFKC", name.strip())
+    s = unicodedata.normalize("NFKC", str(name).strip())
     s = s.translate(HOMOGLYPH_MAP)
     s = "".join(
         ch for ch in unicodedata.normalize("NFD", s)
@@ -155,12 +147,39 @@ def skeleton_key(name: str) -> str:
     return s
 
 
-def get_official_allies_list(cols) -> list[str]:
-    return cols.get("R4", []) + cols.get("R3", []) + cols.get("R2", [])
+def _trailing_digits(s: str) -> str:
+    m = re.search(r"(\d+)$", s)
+    return m.group(1) if m else ""
 
 
-def resolve_to_official_ally(raw_name: str, official_allies: list[str], threshold: float = 0.86) -> str:
-    """Riconduce qualsiasi variante OCR/Unicode al nome ufficiale esatto nella scheda ALLEATI."""
+def canonical_key(name: str) -> str:
+    return skeleton_key(name) or norm(name)
+
+
+def load_official_allies(sh) -> list[str]:
+    """Carica tutti i nomi ufficiali dalla scheda ALLEATI (colonne R4, R3, R2)."""
+    ws_alleati = sh.worksheet("ALLEATI")
+    rows = ws_alleati.get_all_values()
+    allies = []
+    for r in rows[1:]:
+        for col_i in (0, 1, 2):
+            if len(r) > col_i and r[col_i].strip():
+                allies.append(r[col_i].strip())
+    return allies
+
+
+def resolve_to_official_ally(
+    raw_name: str,
+    official_allies: list[str],
+    auto_threshold: float = 0.88,
+    warn_threshold: float = 0.78,
+    warnings_out: list[str] | None = None,
+) -> str:
+    """
+    1) Match esatto o skeleton_key identico -> risolve silenziosamente.
+    2) Fuzzy >= auto_threshold (senza conflitto di numeri finali) -> risolve + emette warning.
+    3) Fuzzy tra warn_threshold e auto_threshold (o numeri finali diversi) -> NON fonde, emette avviso.
+    """
     cleaned = re.sub(r"\s+", " ", str(raw_name or "").strip())
     if not cleaned:
         return ""
@@ -170,16 +189,17 @@ def resolve_to_official_ally(raw_name: str, official_allies: list[str], threshol
         if cleaned.casefold() == ally.casefold():
             return ally
 
-    # 2. Match esatto tramite skeleton_key anti-homoglyph
+    # 2. Match esatto su skeleton_key anti-homoglyph (certo)
     target_key = skeleton_key(cleaned)
     if target_key:
         for ally in official_allies:
             if skeleton_key(ally) == target_key:
                 return ally
 
-    # 3. Fallback fuzzy su skeleton_key per piccole imprecisioni OCR
+    # 3. Valutazione fuzzy su skeleton_key
     best_ally = None
     best_score = 0.0
+    best_ally_key = ""
     if len(target_key) >= 4:
         for ally in official_allies:
             ally_key = skeleton_key(ally)
@@ -189,462 +209,158 @@ def resolve_to_official_ally(raw_name: str, official_allies: list[str], threshol
             if score > best_score:
                 best_score = score
                 best_ally = ally
+                best_ally_key = ally_key
 
-    if best_ally and best_score >= threshold:
-        return best_ally
+    if best_ally:
+        same_digits = _trailing_digits(target_key) == _trailing_digits(best_ally_key)
+
+        if best_score >= auto_threshold and same_digits:
+            msg = f"Auto-match ({best_score:.0%}): '{cleaned}' -> '{best_ally}'"
+            print(f"  [WARNING] {msg}")
+            if warnings_out is not None and msg not in warnings_out:
+                warnings_out.append(msg)
+            return best_ally
+
+        if best_score >= warn_threshold:
+            msg = (
+                f"Verifica nome ({best_score:.0%}): '{cleaned}' simile a '{best_ally}' "
+                f"(non unito in automatico)"
+            )
+            print(f"  [ALERT] {msg}")
+            if warnings_out is not None and msg not in warnings_out:
+                warnings_out.append(msg)
 
     return cleaned
 
 
-def extract_league_prefix(col_a_value: str) -> str:
-    m = re.match(r"^(Lega\s+\d+)", col_a_value.strip(), re.IGNORECASE)
-    return m.group(1).lower() if m else ""
-
-
-def _parse_retry_delay_seconds(exc: ClientError, default_wait: float) -> float:
-    msg = str(exc)
-    m = re.search(r"retry in\s+([0-9]+(?:\.[0-9]+)?)s", msg, re.IGNORECASE)
-    if m:
-        val = float(m.group(1))
-        if val > 1.0:
-            return min(val + 2.0, 90.0)
-    m2 = re.search(r"'retryDelay':\s*'([0-9]+(?:\.[0-9]+)?)s'", msg)
-    if m2:
-        val = float(m2.group(1))
-        if val > 1.0:
-            return min(val + 2.0, 90.0)
-    return default_wait
-
-
-def generate_content_with_retry(
-    client,
-    *,
-    model: str,
-    contents,
-    config=None,
-    fallback_model: str = "",
-    max_retries: int = 6,
-):
-    """Esegue generate_content con retry su 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE ed eventuale fallback."""
-    delay_503 = 2
-    delay_429 = 15.0
-    for attempt in range(1, max_retries + 1):
-        try:
-            return client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
-            )
-        except ClientError as e:
-            if e.code == 429 and attempt < max_retries:
-                wait_s = _parse_retry_delay_seconds(e, delay_429)
-                print(
-                    f"  [Gemini 429] Quota/RPM temporanea su '{model}' "
-                    f"(tentativo {attempt}/{max_retries}), attendo {wait_s:.1f}s..."
-                )
-                time.sleep(wait_s)
-                delay_429 = min(delay_429 * 1.5, 75.0)
-                continue
-            raise
-        except ServerError as e:
-            if e.code == 503 and attempt < max_retries:
-                print(
-                    f"  [Gemini 503] Tentativo {attempt}/{max_retries} su '{model}', "
-                    f"nuovo tentativo tra {delay_503}s..."
-                )
-                time.sleep(delay_503)
-                delay_503 *= 2
-                continue
-            if e.code == 503 and fallback_model and fallback_model != model:
-                print(
-                    f"  [Gemini 503] '{model}' ancora non disponibile, "
-                    f"provo fallback '{fallback_model}'..."
-                )
-                return client.models.generate_content(
-                    model=fallback_model,
-                    contents=contents,
-                    config=config,
-                )
-            raise
-
-
-# --- 2. READ & UPDATE ALLEATI (3 COLONNE: R4 | R3 | R2) ---
-def load_alleati(sh):
-    ws = sh.worksheet("ALLEATI")
-    rows = ws.get_all_values()
-    cols = {"R4": [], "R3": [], "R2": []}
-
-    for r in rows[1:]:
-        if len(r) > 0 and r[0].strip():
-            cols["R4"].append(r[0].strip())
-        if len(r) > 1 and r[1].strip():
-            cols["R3"].append(r[1].strip())
-        if len(r) > 2 and r[2].strip():
-            cols["R2"].append(r[2].strip())
-
-    return ws, cols
-
-
-def build_members_map(cols):
-    members = {}
-    for rank in ("R4", "R3", "R2"):
-        for name in cols[rank]:
-            sk = skeleton_key(name) or norm(name)
-            members[sk] = {"name": name, "rank": rank}
-    return members
-
-
-def update_alleati_with_r2(ws, cols, r2_extracted):
-    """Aggiorna la colonna R2 di ALLEATI con i nomi letti dagli screenshot R2/R1."""
-    if not r2_extracted:
-        return cols
-
-    official_allies = get_official_allies_list(cols)
-    new_r2_map = {}
-    for raw_n in r2_extracted:
-        if not raw_n.strip():
-            continue
-        resolved = resolve_to_official_ally(raw_n, official_allies)
-        sk = skeleton_key(resolved) or norm(resolved)
-        new_r2_map[sk] = resolved
-
-    old_r2 = list(cols["R2"])
-
-    new_r4 = [n for n in cols["R4"] if (skeleton_key(n) or norm(n)) not in new_r2_map]
-    new_r3 = [n for n in cols["R3"] if (skeleton_key(n) or norm(n)) not in new_r2_map]
-
-    r4_r3_keys = {(skeleton_key(n) or norm(n)) for n in new_r4 + new_r3}
-    for old_name in old_r2:
-        sk_old = skeleton_key(old_name) or norm(old_name)
-        if sk_old not in new_r2_map and sk_old not in r4_r3_keys:
-            new_r3.append(old_name)
-            r4_r3_keys.add(sk_old)
-
-    existing_map = build_members_map(cols)
-    new_r2 = [
-        existing_map[k]["name"] if k in existing_map else orig_name
-        for k, orig_name in new_r2_map.items()
-    ]
-
-    new_r4.sort(key=lambda s: s.lower())
-    new_r3.sort(key=lambda s: s.lower())
-    new_r2.sort(key=lambda s: s.lower())
-
-    max_len = max(len(new_r4), len(new_r3), len(new_r2))
-    out_rows = [[f"R4 ({len(new_r4)})", f"R3 ({len(new_r3)})", f"R2 ({len(new_r2)})"]]
-    for i in range(max_len):
-        out_rows.append([
-            new_r4[i] if i < len(new_r4) else "",
-            new_r3[i] if i < len(new_r3) else "",
-            new_r2[i] if i < len(new_r2) else "",
-        ])
-
-    prev_len = max(len(cols["R4"]), len(cols["R3"]), len(cols["R2"])) + 1
-    while len(out_rows) < prev_len:
-        out_rows.append(["", "", ""])
-
-    ws.update(range_name=f"A1:C{len(out_rows)}", values=out_rows)
-    print(f"Scheda ALLEATI aggiornata: R4={len(new_r4)}, R3={len(new_r3)}, R2={len(new_r2)}")
-    return {"R4": new_r4, "R3": new_r3, "R2": new_r2}
-
-
-# --- 3. DOWNLOAD & CLASSIFY ALL SCREENSHOTS FROM DRIVE ---
-def extract_all_from_drive():
-    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
-    files = drive_service.files().list(q=q, fields="files(id, name, mimeType)").execute().get("files", [])
-    if not files:
-        msg = "BLOCCATO: nessun file trovato in 05 Personale > 00. Last War > Donazioni. Carica gli screenshot e riprova."
-        write_drive_check("BLOCKED", msg, {"donations": 0, "vs": 0, "r2": 0})
-        raise RuntimeError(msg)
-
-    print(f"Trovati {len(files)} screenshot su Drive (intervallo tra chiamate: {REQUEST_INTERVAL_SECONDS}s).")
-    donations = {}
-    vs_entries = {}
-    vs_type = ""
-    r2_names = []
-
-    prompt = (
-        "Analizza questo screenshot di Last War: Survival Game e classificalo in UNO di questi tipi:\n"
-        '1) "DONATIONS": classifica donazioni settimanali alleanza (punteggi tipici 0 - 150.000). '
-        "Ignora la riga verde riassuntiva in fondo (duplicato del giocatore corrente).\n"
-        '2) "VS": classifica Duello Alleanza / VS (punteggi in milioni es. 12.4M, 45,200,000). '
-        'Indica anche "vs_type": "PUSH" se è classifica settimanale/totale, "ECO" se è classifica giornaliera (es. sabato), altrimenti "".\n'
-        '3) "RANK_R2": lista membri dell\'alleanza che mostra i gradi R2 o R1.\n'
-        '4) "OTHER": qualsiasi altra schermata.\n\n'
-        "Rispondi SOLO con un JSON valido in questo formato:\n"
-        "{\n"
-        '  "type": "DONATIONS" | "VS" | "RANK_R2" | "OTHER",\n'
-        '  "vs_type": "PUSH" | "ECO" | "",\n'
-        '  "entries": [\n'
-        '    {"name": "NomeEsatto", "points": 75400, "rank": 1}\n'
-        "  ]\n"
-        "}\n"
-        "REGOLE IMPORTANTI:\n"
-        "- Rimuovi eventuali prefissi di grado (R1, R2, R3, R4, R5) dal nome del giocatore.\n"
-        "- Mantieni ESATTAMENTE caratteri speciali, accenti, simboli e alfabeti (cirillico, greco, cinese, ecc.).\n"
-        "- Per DONATIONS e VS converti i punti in intero (es. 75,400 -> 75400; 12.4M -> 12400000).\n"
-        "- Per RANK_R2 inserisci solo i giocatori di grado R2 o R1 (points=0)."
+def load_font(size: int, bold: bool = False):
+    paths = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ]
     )
-
-    for idx, f in enumerate(files):
-        buf = io.BytesIO()
-        downloader = MediaIoBaseDownload(buf, drive_service.files().get_media(fileId=f["id"]))
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-        img_bytes = buf.getvalue()
-
-        resp = generate_content_with_retry(
-            genai_client,
-            model=PRIMARY_MODEL,
-            contents=[
-                types.Part.from_bytes(data=img_bytes, mime_type=f["mimeType"]),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-            fallback_model=FALLBACK_MODEL,
-            max_retries=6,
-        )
-        parsed = json.loads(resp.text)
-        kind = str(parsed.get("type", "OTHER")).upper()
-        entries = parsed.get("entries", [])
-        print(f"  - {f['name']}: classificato come {kind} ({len(entries)} voci)")
-
-        if kind == "DONATIONS":
-            for item in entries:
-                n = str(item.get("name", "")).strip()
-                pts = int(float(item.get("points", 0) or 0))
-                if not n:
-                    continue
-                k = skeleton_key(n) or norm(n)
-                if k not in donations or pts > donations[k]["points"]:
-                    donations[k] = {"name": n, "points": pts}
-
-        elif kind == "VS":
-            if parsed.get("vs_type") and not vs_type:
-                vs_type = str(parsed["vs_type"]).upper()
-            for item in entries:
-                n = str(item.get("name", "")).strip()
-                pts = int(float(item.get("points", 0) or 0))
-                rk = int(item.get("rank", 999) or 999)
-                if not n:
-                    continue
-                k = skeleton_key(n) or norm(n)
-                if k not in vs_entries or pts > vs_entries[k]["points"]:
-                    vs_entries[k] = {"name": n, "points": pts, "rank": rk}
-
-        elif kind == "RANK_R2":
-            for item in entries:
-                n = str(item.get("name", "")).strip()
-                if n:
-                    r2_names.append(n)
-
-        if idx < len(files) - 1 and REQUEST_INTERVAL_SECONDS > 0:
-            time.sleep(REQUEST_INTERVAL_SECONDS)
-
-    vs_list = sorted(vs_entries.values(), key=lambda x: (-x["points"], x["rank"]))
-    return list(donations.values()), vs_list, vs_type, r2_names
+    for p in paths:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
 
 
-# --- 4. PRE-FLIGHT VALIDATION & FIRESTORE STATUS ---
-def write_drive_check(state: str, message: str, counts: dict):
-    db.collection("draws").document("drive_check").set({
-        "status": state,  # "OK" | "BLOCKED" | "CONFIRM_R2"
-        "message": message,
-        "donationsCount": counts.get("donations", 0),
-        "vsCount": counts.get("vs", 0),
-        "r2Count": counts.get("r2", 0),
-        "updatedAt": firestore.SERVER_TIMESTAMP,
-    })
-
-
-def validate_extracted_data(donations, vs_list, r2_names):
-    allow_missing_r2 = os.environ.get("ALLOW_MISSING_R2", "false").strip().lower() == "true"
-    counts = {
-        "donations": len(donations),
-        "vs": len(vs_list),
-        "r2": len(r2_names),
-    }
-
-    missing_required = []
-    if not donations:
-        missing_required.append("Donazioni (0 rilevati)")
-    if not vs_list:
-        missing_required.append("Classifica VS (0 rilevati)")
-
-    if missing_required:
-        msg = (
-            f"BLOCCATO: mancano schermate obbligatorie — {', '.join(missing_required)}. "
-            "Carica gli screenshot mancanti in 05 Personale > 00. Last War > Donazioni e riprova."
-        )
-        write_drive_check("BLOCKED", msg, counts)
-        raise RuntimeError(msg)
-
-    if not r2_names and not allow_missing_r2:
-        msg = (
-            f"Trovati {len(donations)} giocatori Donazioni e {len(vs_list)} voci VS, "
-            "ma 0 screenshot R1/R2. Vuoi procedere comunque mantenendo le impostazioni precedenti?"
-        )
-        write_drive_check("CONFIRM_R2", msg, counts)
-        print(msg)
-        return False
-
-    write_drive_check(
-        "OK",
-        f"Validazione superata: {len(donations)} Donazioni, {len(vs_list)} VS, {len(r2_names)} R1/R2.",
-        counts,
+def get_latest_completed_draw():
+    draws_ref = db.collection("draws")
+    docs = (
+        draws_ref.where(filter=FieldFilter("status", "==", "COMPLETED"))
+        .order_by("completedAt", direction=firestore.Query.DESCENDING)
+        .limit(1)
+        .stream()
     )
-    return True
+    for d in docs:
+        return d.id, d.to_dict()
+    return None, None
 
 
-def build_candidate_pools(donations, cols, r2_names):
-    """Costruisce i pool Train (>= 75.000, minimo 14) e VIP (50.000-74.999) escludendo R2/R1 con matching canonico."""
-    official_allies = get_official_allies_list(cols)
+def upload_to_drive(oauth_drive, file_path, file_name, folder_id):
+    media = MediaFileUpload(file_path, mimetype="image/png", resumable=True)
+    file_metadata = {"name": file_name, "parents": [folder_id]}
+    f = (
+        oauth_drive.files()
+        .create(body=file_metadata, media_body=media, fields="id, webViewLink")
+        .execute()
+    )
+    print(f"Uploaded '{file_name}' to Drive folder {folder_id} (ID: {f['id']})")
+    return f.get("webViewLink", "")
 
-    r2_keys = set()
-    for n in r2_names:
-        resolved = resolve_to_official_ally(n, official_allies)
-        r2_keys.add(skeleton_key(resolved) or norm(resolved))
-    if not r2_keys:
-        r2_keys = {(skeleton_key(n) or norm(n)) for n in cols.get("R2", [])}
 
-    eligible_by_key = {}
-
-    for item in donations:
-        raw_name = item["name"].strip()
-        pts = int(item.get("points", 0) or 0)
-        if not raw_name or pts < VIP_MIN:
+def pick_with_reserves(primary, reserves, blocked_keys, official_allies, count=7, warnings_out=None):
+    chosen = []
+    used = set(blocked_keys)
+    for raw_name in list(primary) + list(reserves):
+        official_name = resolve_to_official_ally(raw_name, official_allies, warnings_out=warnings_out)
+        k = canonical_key(official_name)
+        if not k or k in used:
             continue
-        official_name = resolve_to_official_ally(raw_name, official_allies)
-        sk = skeleton_key(official_name) or norm(official_name)
-        if sk in r2_keys:
-            continue
-        if sk not in eligible_by_key or pts > eligible_by_key[sk]["points"]:
-            eligible_by_key[sk] = {"name": official_name, "points": pts}
-
-    eligible = sorted(eligible_by_key.values(), key=lambda x: -x["points"])
-
-    above_train = [x for x in eligible if x["points"] >= TRAIN_THRESHOLD]
-    if len(above_train) >= MIN_TRAIN_POOL:
-        train_items = above_train
-    else:
-        train_items = eligible[:MIN_TRAIN_POOL]
-
-    train_keys = {(skeleton_key(x["name"]) or norm(x["name"])) for x in train_items}
-    vip_items = [
-        x for x in eligible
-        if (skeleton_key(x["name"]) or norm(x["name"])) not in train_keys and x["points"] >= VIP_MIN
-    ]
-
-    return [x["name"] for x in train_items], [x["name"] for x in vip_items]
+        chosen.append(official_name)
+        used.add(k)
+        if len(chosen) == count:
+            break
+    while len(chosen) < count:
+        chosen.append("")
+    return chosen
 
 
-def get_next_week_r4_slot1_names(sh, official_allies: list[str]):
-    """Legge i nomi R4/R5 già assegnati in Fascia 1 (Lun-Mer) della prossima settimana vuota in CALENDARIO."""
-    ws = sh.worksheet("CALENDARIO")
-    rows = ws.get_all_values()
-    for i, r in enumerate(rows):
-        val = r[0].strip() if r else ""
-        if val.startswith("Lega ") and i + 6 < len(rows):
-            e_empty = all(not (rows[i + d][4].strip() if len(rows[i + d]) > 4 else "") for d in range(7))
-            if e_empty:
-                used = set()
-                for d in (0, 1, 2):
-                    row_d = rows[i + d]
-                    for col_i in (2, 3):
-                        if len(row_d) > col_i and row_d[col_i].strip():
-                            resolved = resolve_to_official_ally(row_d[col_i], official_allies)
-                            used.add(skeleton_key(resolved) or norm(resolved))
-                return used
-    return set()
-
-
-def classify_vs_candidates(vs_list, r4_slot1_used, official_allies: list[str]):
-    """Classifica i candidati VS normalizzati su ALLEATI escludendo R4/R5 già in Fascia 1."""
-    sorted_vs = sorted(
-        [e for e in vs_list if isinstance(e, dict) and str(e.get("name", "")).strip()],
+def extract_vs_ranked_names(draw_data, official_allies, warnings_out=None):
+    entries = draw_data.get("vsEntries") or []
+    sorted_entries = sorted(
+        [e for e in entries if isinstance(e, dict) and str(e.get("name", "")).strip()],
         key=lambda x: x.get("rank", 999999),
     )
     out = []
-    seen_vs_keys = set()
-    eligible_idx = 0
-
-    for item in sorted_vs:
-        raw_name = str(item["name"]).strip()
-        official_name = resolve_to_official_ally(raw_name, official_allies)
-        sk = skeleton_key(official_name) or norm(official_name)
-        if not sk or sk in seen_vs_keys:
-            continue
-        seen_vs_keys.add(sk)
-
-        if sk in r4_slot1_used:
-            role = "R4 SLOT 1"
-        else:
-            eligible_idx += 1
-            if eligible_idx <= 4:
-                role = f"TRAIN #{eligible_idx}"
-            elif eligible_idx <= 8:
-                role = f"VIP #{eligible_idx - 4}"
-            else:
-                role = f"RESERVE #{eligible_idx - 8}"
-
-        out.append({
-            "rank": item.get("rank", len(out) + 1),
-            "name": official_name,
-            "points": int(item.get("points", 0) or 0),
-            "role": role,
-        })
+    seen = set()
+    for e in sorted_entries:
+        official_name = resolve_to_official_ally(e["name"], official_allies, warnings_out=warnings_out)
+        k = canonical_key(official_name)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(official_name)
     return out
 
 
-def generate_candidates_image(train_candidates, vip_candidates, vs_classified, vs_type, out_path):
-    W = 1080
-    f_title = load_font(48, bold=True)
-    f_sub = load_font(23, bold=False)
-    f_badge = load_font(22, bold=True)
-    f_sec = load_font(24, bold=True)
-    f_item = load_font(23, bold=True)
-    f_num = load_font(21, bold=True)
-    f_tag = load_font(18, bold=True)
-    f_foot = load_font(19, bold=False)
+def parse_league_header(col_a_text: str) -> str:
+    m = re.search(r"Lega\s*(\d+).*?(\d+/\d+)", col_a_text, re.IGNORECASE)
+    if m:
+        return f"LEAGUE {m.group(1)} (W{m.group(2)})"
+    m2 = re.search(r"Lega\s*(\d+)", col_a_text, re.IGNORECASE)
+    if m2:
+        return f"LEAGUE {m2.group(1)}"
+    return col_a_text.upper() if col_a_text else "WEEKLY LEAGUE"
 
-    sections = [
-        ("TRAIN CANDIDATES (DRAW POOL)", [(i + 1, n, "") for i, n in enumerate(train_candidates)], "#38BDF8", "#BAE6FD"),
-        ("VIP CANDIDATES (DRAW POOL)", [(i + 1, n, "") for i, n in enumerate(vip_candidates)], "#10B981", "#A7F3D0"),
-        (
-            "VS RANKING — SLOT 1 (THU–SUN + RESERVES)",
-            [(x["rank"], x["name"], x["role"]) for x in vs_classified],
-            "#F59E0B",
-            "#FDE68A",
-        ),
-    ]
 
-    row_h = 44
-    total_h = 230
-    for _, rows_sec, _, _ in sections:
-        total_h += 68 + max(len(rows_sec), 1) * row_h + 18 + 22
-    H = max(total_h + 110, 1280)
+def short_dd_mm(date_str: str) -> str:
+    m = re.search(r"(\d{1,2})[/.-](\d{1,2})", date_str)
+    if m:
+        return f"{int(m.group(1)):02d}/{int(m.group(2)):02d}"
+    return date_str.strip()
 
+
+def generate_results_image(draw_data, out_path):
+    W, H = 1080, 1920
     img = Image.new("RGB", (W, H), "#090E1A")
     draw = ImageDraw.Draw(img)
 
-    date_str = datetime.now().strftime("%d/%m/%Y")
-    mode_up = (vs_type or "PUSH").upper()
+    f_title = load_font(52, bold=True)
+    f_sub = load_font(24, bold=False)
+    f_badge = load_font(22, bold=True)
+    f_sec = load_font(25, bold=True)
+    f_item = load_font(24, bold=True)
+    f_num = load_font(22, bold=True)
+    f_foot = load_font(19, bold=False)
 
-    draw.rounded_rectangle([32, 24, W - 32, 196], radius=18, fill="#10182B", outline="#24324D", width=2)
+    date_str = datetime.now().strftime("%d/%m/%Y")
+
+    draw.rounded_rectangle([32, 24, W - 32, 200], radius=18, fill="#10182B", outline="#24324D", width=2)
     draw.rectangle([32, 24, W - 32, 34], fill="#38BDF8")
 
-    draw.text((64, 76), "ELIGIBLE CANDIDATES", fill="#FFFFFF", font=f_title, anchor="lm")
-    draw.text((64, 136), f"HALO ALLIANCE  •  {date_str}", fill="#94A3B8", font=f_sub, anchor="lm")
+    draw.text((64, 66), "OFFICIAL DRAW RESULTS", fill="#FFFFFF", font=f_title, anchor="lm")
+    draw.text((64, 134), f"HALO ALLIANCE  •  {date_str}", fill="#94A3B8", font=f_sub, anchor="lm")
 
-    mode_fill = "#D97706" if mode_up == "PUSH" else "#059669"
-    mode_out = "#FBBF24" if mode_up == "PUSH" else "#34D399"
-    draw.rounded_rectangle([W - 275, 58, W - 62, 114], radius=12, fill=mode_fill, outline=mode_out, width=2)
-    draw.text((W - 168, 86), f"VS: {mode_up}", fill="#FFFFFF", font=f_badge, anchor="mm")
+    draw.rounded_rectangle([W - 280, 56, W - 64, 108], radius=12, fill="#059669", outline="#10B981", width=2)
+    draw.text((W - 172, 82), "COMPLETED", fill="#FFFFFF", font=f_badge, anchor="mm")
 
-    y_top = 224
-    for title, items, accent, text_col in sections:
-        box_h = 68 + max(len(items), 1) * row_h + 16
+    sections = [
+        ("TRAIN DRIVERS", draw_data.get("trainDrivers", []), "#38BDF8", "#BAE6FD", 228),
+        ("TRAIN RESERVES", draw_data.get("trainReserves", []), "#6366F1", "#C7D2FE", 650),
+        ("VIP WINNERS", draw_data.get("vipWinners", []), "#FBBF24", "#FDE68A", 990),
+        ("VIP RESERVES", draw_data.get("vipReserves", []), "#F59E0B", "#FCD34D", 1412),
+    ]
+
+    for title, items, accent, text_col, y_top in sections:
+        row_h = 46
+        box_h = 68 + max(len(items), 1) * row_h + 14
         draw.rounded_rectangle([32, y_top, W - 32, y_top + box_h], radius=16, fill="#10182B", outline="#24324D", width=2)
 
         draw.rounded_rectangle([52, y_top + 18, 60, y_top + 46], radius=4, fill=accent)
@@ -652,111 +368,258 @@ def generate_candidates_image(train_candidates, vip_candidates, vs_classified, v
         draw.text((W - 56, y_top + 32), f"{len(items)} PLAYERS", fill="#94A3B8", font=f_foot, anchor="rm")
         draw.line([(52, y_top + 60), (W - 52, y_top + 60)], fill="#1E293B", width=2)
 
-        if not items:
-            draw.text((64, y_top + 88), "No eligible players", fill="#94A3B8", font=f_item, anchor="lm")
-        else:
-            y_curr = y_top + 86
-            for i, (rk, name, role_tag) in enumerate(items):
-                draw.text((64, y_curr), f"#{rk}", fill=accent, font=f_num, anchor="lm")
-                draw.text((132, y_curr), str(name), fill=text_col, font=f_item, anchor="lm")
-                if role_tag:
-                    if role_tag.startswith("TRAIN"):
-                        t_bg, t_fg = "#0C4A6E", "#7DD3FC"
-                    elif role_tag.startswith("VIP"):
-                        t_bg, t_fg = "#064E3B", "#6EE7B7"
-                    elif role_tag.startswith("RESERVE"):
-                        t_bg, t_fg = "#3B2406", "#FCD34D"
-                    else:
-                        t_bg, t_fg = "#1E293B", "#94A3B8"
-                    pill_w = 185
-                    draw.rounded_rectangle(
-                        [W - 54 - pill_w, y_curr - 14, W - 54, y_curr + 14],
-                        radius=8,
-                        fill=t_bg,
-                    )
-                    draw.text((W - 54 - pill_w // 2, y_curr), role_tag, fill=t_fg, font=f_tag, anchor="mm")
-                if i < len(items) - 1:
-                    draw.line([(52, y_curr + 22), (W - 52, y_curr + 22)], fill="#172033", width=1)
-                y_curr += row_h
+        y_curr = y_top + 86
+        for i, name in enumerate(items):
+            draw.text((64, y_curr), f"#{i + 1}", fill=accent, font=f_num, anchor="lm")
+            draw.text((130, y_curr), str(name), fill=text_col, font=f_item, anchor="lm")
+            if i < len(items) - 1:
+                draw.line([(52, y_curr + 23), (W - 52, y_curr + 23)], fill="#172033", width=1)
+            y_curr += row_h
 
-        y_top += box_h + 22
-
-    draw.rounded_rectangle([32, H - 96, W - 32, H - 24], radius=14, fill="#10182B", outline="#24324D", width=2)
-    draw.text(
-        (W // 2, H - 60),
-        "Pre-Draw Candidate Pools & VS Reserves (#9+)  •  HALO Alliance",
-        fill="#94A3B8",
-        font=f_foot,
-        anchor="mm",
-    )
+    draw.rounded_rectangle([32, H - 115, W - 32, H - 28], radius=14, fill="#10182B", outline="#24324D", width=2)
+    draw.text((W // 2, H - 84), "All 19:00-20:00 CET Slots  •  Donation Draw", fill="#FBBF24", font=f_badge, anchor="mm")
+    draw.text((W // 2, H - 50), "Generated automatically  |  Synced to Google Sheets", fill="#94A3B8", font=f_foot, anchor="mm")
 
     img.save(out_path, "PNG")
-    print(f"Candidates image generated: {out_path}")
+    print(f"Results image generated: {out_path}")
 
 
-def upsert_weekly_draft(train_candidates, vip_candidates, vs_list, vs_type):
-    """Aggiorna la bozza DRAFT esistente (mantenendo i parametri configurati) o ne crea una nuova."""
-    existing_drafts = list(
-        db.collection("draws").where("status", "==", "DRAFT").limit(1).stream()
-    )
+def generate_calendar_image(week_rows, league_label, mode_label, out_path):
+    W, H = 1080, 1920
+    img = Image.new("RGB", (W, H), "#090E1A")
+    draw = ImageDraw.Draw(img)
 
-    if existing_drafts:
-        doc_ref = existing_drafts[0].reference
-        doc_ref.update({
-            "trainCandidates": train_candidates,
-            "vipCandidates": vip_candidates,
-            "vsEntries": vs_list,
-            "vsType": vs_type or "",
-            "updatedAt": firestore.SERVER_TIMESTAMP,
-        })
-        print(f"Bozza DRAFT aggiornata ({doc_ref.id}): Train={len(train_candidates)}, VIP={len(vip_candidates)}")
-    else:
-        doc_ref = db.collection("draws").document()
-        doc_ref.set({
-            "status": "DRAFT",
-            "trainCandidates": train_candidates,
-            "vipCandidates": vip_candidates,
-            "vsEntries": vs_list,
-            "vsType": vs_type or "",
-            "trainCount": 7,
-            "trainReserveCount": 5,
-            "vipCount": 7,
-            "vipReserveCount": 5,
-            "replayHours": 6,
-            "stepSeconds": 2,
-            "createdAt": firestore.SERVER_TIMESTAMP,
-            "updatedAt": firestore.SERVER_TIMESTAMP,
-        })
-        print(f"Nuova bozza DRAFT creata ({doc_ref.id}): Train={len(train_candidates)}, VIP={len(vip_candidates)}")
+    f_title = load_font(54, bold=True)
+    f_sub = load_font(25, bold=False)
+    f_mode = load_font(25, bold=True)
+    f_slot_note = load_font(20, bold=True)
+    f_col_hdr = load_font(22, bold=True)
+    f_day = load_font(26, bold=True)
+    f_pill = load_font(20, bold=True)
+    f_time = load_font(23, bold=False)
+    f_name = load_font(27, bold=True)
+    f_foot_b = load_font(23, bold=True)
+    f_foot = load_font(20, bold=False)
+
+    d_start = short_dd_mm(week_rows[0][1]) if len(week_rows[0]) > 1 else ""
+    d_end = short_dd_mm(week_rows[-1][1]) if len(week_rows[-1]) > 1 else ""
+    year_str = datetime.now().strftime("%Y")
+    date_range = f"{d_start} - {d_end}/{year_str}" if d_start and d_end else year_str
+    league_en = parse_league_header(league_label)
+    mode_up = (mode_label or "PUSH").upper()
+
+    draw.rounded_rectangle([32, 24, W - 32, 206], radius=18, fill="#10182B", outline="#24324D", width=2)
+    draw.rectangle([32, 24, W - 32, 34], fill="#F59E0B")
+
+    draw.text((64, 88), "WEEKLY TRAIN & VIP", fill="#FFFFFF", font=f_title, anchor="lm")
+    draw.text((64, 144), f"{date_range}  •  {league_en}", fill="#94A3B8", font=f_sub, anchor="lm")
+
+    mode_fill = "#D97706" if mode_up == "PUSH" else "#059669"
+    mode_out = "#FBBF24" if mode_up == "PUSH" else "#34D399"
+    draw.rounded_rectangle([W - 275, 58, W - 62, 114], radius=12, fill=mode_fill, outline=mode_out, width=2)
+    draw.text((W - 168, 86), f"MODE: {mode_up}", fill="#FFFFFF", font=f_mode, anchor="mm")
+    draw.text((W - 168, 144), "Slot 1: 14-15 CET", fill="#FBBF24", font=f_slot_note, anchor="mm")
+
+    draw.rounded_rectangle([32, 228, W - 32, 282], radius=12, fill="#131C31", outline="#24324D", width=2)
+    draw.text((60, 255), "TIME (CET)", fill="#CBD5E1", font=f_col_hdr, anchor="lm")
+    draw.text((285, 255), "TRAIN", fill="#38BDF8", font=f_col_hdr, anchor="lm")
+    draw.text((685, 255), "VIP", fill="#FBBF24", font=f_col_hdr, anchor="lm")
+
+    day_names = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
+    y_start = 300
+    card_h = 196
+    gap = 18
+
+    for idx in range(7):
+        row = week_rows[idx] if idx < len(week_rows) else []
+        d_short = short_dd_mm(row[1]) if len(row) > 1 else ""
+        t1 = row[2].strip() if len(row) > 2 else "—"
+        v1 = row[3].strip() if len(row) > 3 else "—"
+        t2 = row[4].strip() if len(row) > 4 else "—"
+        v2 = row[5].strip() if len(row) > 5 else "—"
+
+        is_r4 = idx < 3
+        bar_col = "#6366F1" if is_r4 else "#F59E0B"
+        pill_bg = "#1E1B4B" if is_r4 else "#3B2406"
+        pill_out = "#818CF8" if is_r4 else "#F59E0B"
+        pill_txt_col = "#E0E7FF" if is_r4 else "#FDE68A"
+        pill_text = "14-15: R4/R5" if is_r4 else "14-15: VS"
+
+        y = y_start + idx * (card_h + gap)
+        draw.rounded_rectangle([32, y, W - 32, y + card_h], radius=16, fill="#10182B", outline="#24324D", width=2)
+
+        draw.rounded_rectangle([50, y + 16, 58, y + 44], radius=4, fill=bar_col)
+        draw.text((74, y + 30), f"{day_names[idx]} {d_short}", fill="#FFFFFF", font=f_day, anchor="lm")
+
+        pill_w = 152 if is_r4 else 122
+        draw.rounded_rectangle([W - 50 - pill_w, y + 13, W - 50, y + 47], radius=10, fill=pill_bg, outline=pill_out, width=2)
+        draw.text((W - 50 - pill_w // 2, y + 30), pill_text, fill=pill_txt_col, font=f_pill, anchor="mm")
+
+        draw.line([(48, y + 58), (W - 48, y + 58)], fill="#1E293B", width=2)
+
+        draw.text((60, y + 92), "14:00-15:00", fill="#94A3B8", font=f_time, anchor="lm")
+        draw.text((285, y + 92), t1 or "—", fill="#FFFFFF", font=f_name, anchor="lm")
+        draw.text((685, y + 92), v1 or "—", fill="#FDE68A", font=f_name, anchor="lm")
+
+        draw.line([(48, y + 125), (W - 48, y + 125)], fill="#172033", width=1)
+
+        draw.text((60, y + 159), "19:00-20:00", fill="#94A3B8", font=f_time, anchor="lm")
+        draw.text((285, y + 159), t2 or "—", fill="#BAE6FD", font=f_name, anchor="lm")
+        draw.text((685, y + 159), v2 or "—", fill="#FCD34D", font=f_name, anchor="lm")
+
+    y_foot = y_start + 7 * (card_h + gap) + 4
+    draw.rounded_rectangle([32, y_foot, W - 32, H - 24], radius=14, fill="#10182B", outline="#24324D", width=2)
+    cy = (y_foot + H - 24) // 2
+    draw.text((W // 2, cy - 18), "Deadlines: 15:00 CET (Slot 1)  •  20:00 CET (Slot 2)", fill="#FBBF24", font=f_foot_b, anchor="mm")
+    draw.text((W // 2, cy + 18), "No-show = Slot forfeited to R4  |  All 19:00-20:00 = Donation Draw", fill="#94A3B8", font=f_foot, anchor="mm")
+
+    img.save(out_path, "PNG")
+    print(f"Weekly Schedule image generated: {out_path}")
 
 
 def main():
-    donations, vs_list, vs_type, r2_names = extract_all_from_drive()
-
-    if not validate_extracted_data(donations, vs_list, r2_names):
+    doc_id, draw = get_latest_completed_draw()
+    if not draw:
+        print("No completed draw found in Firestore. Exiting cleanly.")
         return
 
+    if draw.get("syncedToSheet") is True:
+        print(f"Draw {doc_id} already synced to Google Sheets. Skipping duplicate write.")
+        return
+
+    print(f"Processing draw {doc_id} (vsType={draw.get('vsType')})")
+
+    match_warnings = []
     sh = gc.open_by_key(SHEET_ID)
-    ws_alleati, cols = load_alleati(sh)
-    if r2_names:
-        cols = update_alleati_with_r2(ws_alleati, cols, r2_names)
+    official_allies = load_official_allies(sh)
 
-    official_allies = get_official_allies_list(cols)
+    ws = sh.worksheet("CALENDARIO")
+    rows = ws.get_all_values()
 
-    train_candidates, vip_candidates = build_candidate_pools(donations, cols, r2_names)
-    r4_slot1_used = get_next_week_r4_slot1_names(sh, official_allies)
-    vs_classified = classify_vs_candidates(vs_list, r4_slot1_used, official_allies)
+    # Trova la prima settimana (7 righe) con Fascia 2 (col E) vuota
+    target_idx = None
+    for i, r in enumerate(rows):
+        val = r[0].strip() if r else ""
+        if val.startswith("Lega ") and i + 6 < len(rows):
+            e_empty = all(not (rows[i + d][4].strip() if len(rows[i + d]) > 4 else "") for d in range(7))
+            if e_empty:
+                target_idx = i
+                break
 
-    upsert_weekly_draft(train_candidates, vip_candidates, vs_classified, vs_type)
+    if target_idx is None:
+        print("No empty week found in CALENDARIO for Slot 2.")
+        return
 
-    # Genera e carica l'immagine dei candidati nella cartella padre di Donazioni ("00. Last War")
-    if os.environ.get("GDRIVE_REFRESH_TOKEN"):
-        cand_path = "HALO_Candidates.png"
-        generate_candidates_image(train_candidates, vip_candidates, vs_classified, vs_type, cand_path)
-        oauth_drive = get_oauth_drive_service()
-        parent_folder_id = get_parent_folder_id(oauth_drive, DRIVE_FOLDER_ID)
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        upload_to_drive(oauth_drive, cand_path, f"HALO_Candidates_{date_str}.png", parent_folder_id)
+    week_rows = [list(rows[target_idx + d]) for d in range(7)]
+    for d in range(7):
+        while len(week_rows[d]) < 7:
+            week_rows[d].append("")
+
+    # I primi 3 giorni (d=0,1,2 -> Lun-Mer) hanno la rotazione R4/R5 in C:D e restano intatti.
+    # Compiliamo i 4 giorni mancanti (d=3,4,5,6 -> Gio-Dom) in C:D con i vincitori VS normalizzati su ALLEATI.
+    vs_ranked = extract_vs_ranked_names(draw, official_allies, warnings_out=match_warnings)
+    slot1_r4_used = set()
+    for d in (0, 1, 2):
+        for col_i in (2, 3):
+            if week_rows[d][col_i].strip():
+                resolved_r4 = resolve_to_official_ally(week_rows[d][col_i], official_allies)
+                slot1_r4_used.add(canonical_key(resolved_r4))
+
+    vs_days = [3, 4, 5, 6]
+    vs_train = pick_with_reserves(vs_ranked, [], slot1_r4_used, official_allies, len(vs_days), warnings_out=match_warnings)
+    slot1_r4_used |= {canonical_key(x) for x in vs_train if x}
+    vs_vip = pick_with_reserves(vs_ranked, [], slot1_r4_used, official_allies, len(vs_days), warnings_out=match_warnings)
+
+    for idx_vs, d in enumerate(vs_days):
+        if vs_train[idx_vs]:
+            week_rows[d][2] = vs_train[idx_vs]
+        if vs_vip[idx_vs]:
+            week_rows[d][3] = vs_vip[idx_vs]
+
+    # Fascia 2 (col E/F): 7 giorni da estrazione evitando chi è già in Fascia 1 (col C/D) tramite canonical_key
+    slot1_all = set()
+    for d in range(7):
+        for col_i in (2, 3):
+            if week_rows[d][col_i].strip():
+                resolved_s1 = resolve_to_official_ally(week_rows[d][col_i], official_allies)
+                slot1_all.add(canonical_key(resolved_s1))
+
+    t_final = pick_with_reserves(
+        draw.get("trainDrivers", []),
+        draw.get("trainReserves", []),
+        slot1_all,
+        official_allies,
+        7,
+        warnings_out=match_warnings,
+    )
+    v_final = pick_with_reserves(
+        draw.get("vipWinners", []),
+        draw.get("vipReserves", []),
+        slot1_all | {canonical_key(x) for x in t_final if x},
+        official_allies,
+        7,
+        warnings_out=match_warnings,
+    )
+
+    # Determina PUSH / ECO (rispetta eventuale valore già impostato in col G, altrimenti usa vsType rilevato)
+    existing_mode = next((week_rows[d][6].strip().upper() for d in range(7) if week_rows[d][6].strip()), "")
+    detected_mode = str(draw.get("vsType") or "").strip().upper()
+    mode_label = existing_mode if existing_mode in ("PUSH", "ECO") else (detected_mode if detected_mode in ("PUSH", "ECO") else "PUSH")
+
+    for d in range(7):
+        week_rows[d][4] = t_final[d]
+        week_rows[d][5] = v_final[d]
+        week_rows[d][6] = mode_label
+
+    # Scrivi sul foglio:
+    # - C{r+3}:D{r+6} (solo i 4 giorni VS Gio-Dom, senza toccare i 3 giorni R4 Lun-Mer)
+    # - E{r}:G{r+6} (tutti i 7 giorni della Fascia 2 + colonna G PUSH/ECO)
+    target_row_1based = target_idx + 1
+    vs_row_start = target_row_1based + 3
+    batch_vs = [[week_rows[d][2], week_rows[d][3]] for d in vs_days]
+    batch_slot2_and_mode = [[week_rows[d][4], week_rows[d][5], week_rows[d][6]] for d in range(7)]
+
+    ws.update(range_name=f"C{vs_row_start}:D{target_row_1based + 6}", values=batch_vs)
+    ws.update(range_name=f"E{target_row_1based}:G{target_row_1based + 6}", values=batch_slot2_and_mode)
+    print(f"Updated CALENDARIO: VS in C{vs_row_start}:D{target_row_1based + 6}, Draw+Mode ({mode_label}) in E{target_row_start}:G{target_row_1based + 6}.")
+
+    # Normalizza anche le liste salvate su Firestore per l'immagine dei risultati ufficiali
+    normalized_draw = dict(draw)
+    for field in ("trainDrivers", "trainReserves", "vipWinners", "vipReserves"):
+        normalized_draw[field] = [
+            resolve_to_official_ally(n, official_allies) for n in (draw.get(field) or [])
+        ]
+
+    league_label = week_rows[0][0].strip()
+
+    res_path = "HALO_Draw_Results.png"
+    cal_path = "HALO_Weekly_Schedule.png"
+    generate_results_image(normalized_draw, res_path)
+    generate_calendar_image(week_rows, league_label, mode_label, cal_path)
+
+    # Upload nella cartella padre di Donazioni ("00. Last War") tramite OAuth
+    oauth_drive = get_oauth_drive_service()
+    parent_folder_id = get_parent_folder_id(oauth_drive, DRIVE_FOLDER_ID)
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", parent_folder_id)
+    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", parent_folder_id)
+
+    # Sposta tutti gli screenshot in "Old" dentro "Donazioni" (creando "Old" se non esiste)
+    old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
+    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
+    files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
+    for f in files:
+        if not f["name"].startswith("HALO_"):
+            move_file_to_folder(oauth_drive, f["id"], old_folder_id)
+            print(f"Moved screenshot '{f['name']}' to Old.")
+
+    # Marca l'estrazione come sincronizzata (registrando eventuali warning sui nomi)
+    db.collection("draws").document(doc_id).update({
+        "syncedToSheet": True,
+        "syncMatchWarnings": match_warnings,
+        "syncedAt": firestore.SERVER_TIMESTAMP,
+    })
+    print(f"Marked draw {doc_id} as syncedToSheet=True.")
 
 
 if __name__ == "__main__":
