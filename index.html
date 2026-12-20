@@ -385,7 +385,7 @@
 
         <div class="action-bar" style="justify-content:flex-start;">
           <button id="btn-load-drive" class="btn">Carica da Drive</button>
-          <button id="btn-save-draft" class="btn secondary">Save Draft</button>
+          <button id="btn-archive-clear" class="btn amber">Archive &amp; Clear</button>
           <button id="btn-start-draw" class="btn green">Start Live Draw</button>
         </div>
         <div id="mgr-status" class="muted"></div>
@@ -888,7 +888,7 @@
       return;
     }
 
-    const pub = allDraws.find(d => d.status === "COMPLETED");
+    const pub = allDraws.find(d => d.status === "COMPLETED" || d.status === "ARCHIVED");
     if (!pub) {
       document.getElementById("home-badge").textContent = "NO DRAWS YET";
       document.getElementById("home-results").innerHTML = "";
@@ -907,13 +907,15 @@
   }
 
   function renderHistory() {
-    const completed = allDraws.filter(d => d.status === "COMPLETED");
+    const completed = allDraws.filter(d => d.status === "COMPLETED" || d.status === "ARCHIVED");
     const box = document.getElementById("history-list");
     if (!completed.length) {
       box.innerHTML = `<div class="card muted">No completed draws yet.</div>`;
       return;
     }
-    box.innerHTML = completed.map(d => `
+    box.innerHTML = completed.map(d => {
+      const hasCandidates = (d.trainCandidates?.length || 0) > 0 || (d.vipCandidates?.length || 0) > 0 || (d.vsEntries?.length || 0) > 0;
+      return `
       <div class="hist-item">
         <div class="hist-top">
           <b>${fmtDate(d.completedAt)}</b>
@@ -926,13 +928,24 @@
         </div>
         <div id="hb-${d.id}" class="hist-body">
           ${renderDrawCards(d, Infinity)}
+          ${hasCandidates ? `
+            <details style="margin-top:12px;">
+              <summary style="cursor:pointer; font-weight:700; color:var(--amber); padding:6px 0;">
+                Mostra candidati di partenza
+              </summary>
+              <div style="margin-top:10px;">
+                ${renderDraftCandidatesCards(d)}
+              </div>
+            </details>
+          ` : `<div class="muted" style="margin-top:10px;">Nessun elenco candidati salvato per questa estrazione.</div>`}
         </div>
       </div>
-    `).join("");
+    `;
+    }).join("");
   }
 
   function renderManagerLatest() {
-    const latest = allDraws.find(d => d.status === "COMPLETED");
+    const latest = allDraws.find(d => d.status === "COMPLETED" || d.status === "ARCHIVED");
     const box = document.getElementById("mgr-latest-results");
     if (!latest) { box.innerHTML = ""; return; }
     box.innerHTML = `
@@ -957,7 +970,6 @@
     const draft = allDraws.find(d => d.status === "DRAFT");
     if (!draft) {
       activeDraftId = null;
-      clearManagerInputs();
       return;
     }
     activeDraftId = draft.id;
@@ -1103,9 +1115,18 @@
     }
   };
 
-  document.getElementById("btn-save-draft").onclick = async () => {
-    await saveDraft();
-    document.getElementById("mgr-status").textContent = "Draft saved successfully (duplicates & overlaps cleaned).";
+  document.getElementById("btn-archive-clear").onclick = async () => {
+    if (!confirm("Vuoi archiviare l'estrazione corrente e svuotare i candidati dal modulo?")) return;
+    const targetId = activeDraftId || (allDraws.find(d => d.status === "COMPLETED")?.id || null);
+    if (targetId) {
+      await updateDoc(doc(db, "draws", targetId), {
+        status: "ARCHIVED",
+        archivedAt: serverTimestamp()
+      });
+    }
+    activeDraftId = null;
+    clearManagerInputs();
+    document.getElementById("mgr-status").textContent = "Estrazione archiviata e candidati svuotati.";
   };
 
   document.getElementById("btn-start-draw").onclick = async () => {
@@ -1146,12 +1167,9 @@
         await updateDoc(doc(db, "draws", drawId), {
           revealedCount: total,
           status: "COMPLETED",
-          trainCandidates: [],
-          vipCandidates: [],
           completedAt: serverTimestamp()
         });
         activeDraftId = null;
-        clearManagerInputs();
         document.getElementById("mgr-status").textContent = "Draw completed & locked! Avvio sync su Google Sheet...";
         triggerGitHubWorkflow("sync_to_sheet.yml")
           .then((r) => {
