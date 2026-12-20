@@ -581,7 +581,7 @@ def main():
 
     ws.update(range_name=f"C{vs_row_start}:D{target_row_1based + 6}", values=batch_vs)
     ws.update(range_name=f"E{target_row_1based}:G{target_row_1based + 6}", values=batch_slot2_and_mode)
-    print(f"Updated CALENDARIO: VS in C{vs_row_start}:D{target_row_1based + 6}, Draw+Mode ({mode_label}) in E{target_row_start}:G{target_row_1based + 6}.")
+    print(f"Updated CALENDARIO: VS in C{vs_row_start}:D{target_row_1based + 6}, Draw+Mode ({mode_label}) in E{target_row_1based}:G{target_row_1based + 6}.")
 
     # Normalizza anche le liste salvate su Firestore per l'immagine dei risultati ufficiali
     normalized_draw = dict(draw)
