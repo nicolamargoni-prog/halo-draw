@@ -321,10 +321,16 @@ def parse_league_header(col_a_text: str) -> str:
 
 
 def short_dd_mm(date_str: str) -> str:
-    m = re.search(r"(\d{1,2})[/.-](\d{1,2})", date_str)
-    if m:
-        return f"{int(m.group(1)):02d}/{int(m.group(2)):02d}"
-    return date_str.strip()
+    s = date_str.strip()
+    # Formato ISO: YYYY-MM-DD (o YYYY/MM/DD)
+    m_iso = re.search(r"\b(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})\b", s)
+    if m_iso:
+        return f"{int(m_iso.group(3)):02d}/{int(m_iso.group(2)):02d}"
+    # Formato italiano: DD/MM/YYYY o DD/MM
+    m_it = re.search(r"\b(\d{1,2})[/.-](\d{1,2})(?:[/.-]\d{2,4})?\b", s)
+    if m_it:
+        return f"{int(m_it.group(1)):02d}/{int(m_it.group(2)):02d}"
+    return s
 
 
 def generate_results_image(draw_data, out_path):
