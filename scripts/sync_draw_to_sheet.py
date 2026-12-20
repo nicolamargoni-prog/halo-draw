@@ -608,16 +608,16 @@ def main():
     parent_folder_id = get_parent_folder_id(oauth_drive, DRIVE_FOLDER_ID)
     date_str = datetime.now().strftime("%Y-%m-%d")
     upload_to_drive(oauth_drive, res_path, f"HALO_Draw_Results_{date_str}.png", parent_folder_id)
-    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", parent_folder_id)
+    upload_to_drive(oauth_drive, cal_path, f"HALO_Weekly_Schedule_{date_str}.png", parent_folder_i#d)
 
-    # Sposta tutti gli screenshot in "Old" dentro "Donazioni" (creando "Old" se non esiste)
-    old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
-    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
-    files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
-    for f in files:
-        if not f["name"].startswith("HALO_"):
-            move_file_to_folder(oauth_drive, f["id"], old_folder_id)
-            print(f"Moved screenshot '{f['name']}' to Old.")
+#    # Sposta tutti gli screenshot in "Old" dentro "Donazioni" (creando "Old" se non esiste)
+#    old_folder_id = get_or_create_subfolder(oauth_drive, DRIVE_FOLDER_ID, "Old")
+#    q = f"'{DRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed = false"
+#    files = oauth_drive.files().list(q=q, fields="files(id, name)").execute().get("files", [])
+#    for f in files:
+#        if not f["name"].startswith("HALO_"):
+#            move_file_to_folder(oauth_drive, f["id"], old_folder_id)
+#            print(f"Moved screenshot '{f['name']}' to Old.")
 
     # Marca l'estrazione come sincronizzata (registrando eventuali warning sui nomi)
     db.collection("draws").document(doc_id).update({
