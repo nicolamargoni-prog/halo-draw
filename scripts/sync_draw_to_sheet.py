@@ -112,7 +112,7 @@ HOMOGLYPH_MAP = str.maketrans({
     "Υ": "Y", "У": "Y",
     "Ζ": "Z",
     # Minuscole / simboli simili
-    "н": "N", "η": "N",
+    "н": "H", "η": "N",
     "α": "A", "а": "A",
     "σ": "O", "о": "O", "ο": "O",
     "χ": "X", "х": "X",
@@ -409,7 +409,15 @@ def generate_calendar_image(week_rows, league_label, mode_label, out_path):
 
     d_start = short_dd_mm(week_rows[0][1]) if len(week_rows[0]) > 1 else ""
     d_end = short_dd_mm(week_rows[-1][1]) if len(week_rows[-1]) > 1 else ""
-    year_str = datetime.now().strftime("%Y")
+    end_raw = week_rows[-1][1].strip() if len(week_rows[-1]) > 1 else ""
+    m_year = re.search(r"\b(20\d{2})\b", end_raw)
+    if m_year:
+        year_str = m_year.group(1)
+    else:
+        now = datetime.now()
+        year_num = now.year + 1 if (d_start.endswith("/12") and d_end.endswith("/01") and now.month == 12) else now.year
+        year_str = str(year_num)
+
     date_range = f"{d_start} - {d_end}/{year_str}" if d_start and d_end else year_str
     league_en = parse_league_header(league_label)
     mode_up = (mode_label or "PUSH").upper()
